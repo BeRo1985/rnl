@@ -187,6 +187,45 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          changes the ClientHello of every handshake, including those against relays which have
          never heard of it. Only the server side of it is offered: the other half says what this
          end could present, and this end presents nothing
+   - TLS 1.3 client over TCP (RFC 8446), like the DTLS client above owning no socket and no clock of
+     its own: bytes go in, bytes come out, and whoever holds the connection moves them
+       - TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256, x25519 and
+         secp256r1, SNI, ALPN, HelloRetryRequest with cookie, middlebox compatibility mode, KeyUpdate
+         and close_notify. Nothing below 1.3 is offered or accepted: a server which only speaks 1.2 is
+         refused, not negotiated down to
+       - Certificates are checked the way the DTLS client checks them, and that now includes RSA:
+         keys of 2048 to 8192 bits, PKCS#1 v1.5 in the certificates and RSA-PSS in CertificateVerify.
+         A path ends at the first certificate the trust store vouches for, so a server which sends a
+         cross-signed root along with its chain is not judged by the extra certificate
+       - Tested against a stub server with nine honest and twenty three deliberately broken
+         behaviours, against OpenSSL, and against the servers of the public web
+   - AES-GCM (NIST SP 800-38D)
+       - Constant time in plain Pascal: bitsliced AES with the Boyar-Peralta S-box and a GHASH
+         without tables, so that no memory access depends on the key or the data
+       - AES-NI with PCLMULQDQ on x86-64 and AES with PMULL on ARMv8, chosen at run time from CPUID
+         or HWCAP. RNLPurePascal leaves only the Pascal path. The self test holds both paths against
+         each other and against vectors generated with OpenSSL
+   - RSA signature verification, Montgomery arithmetic on 32 bit limbs, PKCS#1 v1.5 checked by
+     encoding and comparing rather than by parsing, and PSS. Verification only: RNL holds no RSA
+     private key and signs nothing with RSA
+   - System root certificates. TRNLX509TrustStore reads PEM and DER from memory, files and
+     directories, and the store of the operating system: crypt32 on Windows (loaded at run time),
+     /etc/ssl/cert.pem on Darwin, the usual bundle files and /etc/ssl/certs on Unix, and the cacerts
+     directory on Android
+   - HTTP/1.1 client over TCP or TLS, made for fetching files rather than for browsing. Blocking,
+     one request at a time per client object
+       - GET, HEAD and POST, Content-Length, chunked and close delimited bodies, keep-alive per host
+         with one retry when the server has closed an idle connection in the meantime
+       - Redirects up to a configurable limit, relative ones resolved per RFC 3986. A 303, and a 301
+         or 302 after a POST, become a GET; 307 and 308 keep method and body. Authorization and
+         Cookie headers are not passed on to another host
+       - Downloads into a stream with the SHA-256 of what arrived computed on the way, resumable
+         with Range: a server which ignores the range replaces the partial file instead of having
+         its whole file appended to it, and one which answers with a different range is refused
+       - Response framing per RFC 9112 section 6.3, including the rules against request smuggling:
+         Transfer-Encoding beats Content-Length, and a connection which carried both is not reused
+       - Timeouts on every wait, a progress callback which can cancel, host mapping in the manner of
+         curl's --resolve, and certificate pinning as an alternative to the trust store
    - Hash primitives
        - SHA-512 and BLAKE2B for the handshake, plus SHA-256, SHA-1 and MD5 for what STUN and TURN
          need of them. SHA-1 and MD5 are only ever used for the credentials of a relay which speaks
@@ -220,10 +259,9 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
 
    - TLS over TCP as a fourth transport to the TURN relay. DTLS covers the network which reads what
      leaves it but still passes datagrams; TLS over a stream would cover the one which passes
-     nothing but a stream on port 443. Most of what it needs now exists - the same key schedule,
-     the same certificate handling, the same signatures - and what is missing is a record layer
-     over a stream, which is the easier half of the two: no cookie exchange, no epochs, no
-     fragment reassembly, no retransmission, because the stream underneath already does all of it
+     nothing but a stream on port 443. The TLS 1.3 client exists now and the TURN client already
+     speaks TCP, so what is missing is putting the one under the other the way DTLS is put under
+     it. With 1.3 only, a relay which offers nothing newer than TLS 1.2 stays out of reach
    - The server side of DTLS. What is there is the client, which is what a TURN transport needs.
      A server would have to choose suites rather than offer one, hold a certificate and a private
      key, and answer a cookie exchange - and RNL has no use for it until something wants to be
