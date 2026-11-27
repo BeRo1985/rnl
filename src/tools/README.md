@@ -1,6 +1,6 @@
 # RNL tools
 
-Five programs which are deliberately **not** part of the test suite. Two reasons run through all of
+Ten programs which are deliberately **not** part of the test suite. Two reasons run through all of
 them: they need something RNL does not depend on — the internet, or OpenSSL — and the suite next door
 is hermetic and has to stay that way.
 
@@ -11,12 +11,17 @@ is hermetic and has to stay that way.
 | `capturedtlsvectors.c` | Captures the DTLS 1.2 vectors which `RNL.pas` carries in its self tests |
 | `emsprobe.c` | Asks a real relay whether it honours RFC 7627, and derives a master secret that way if it does |
 | `makechainvectors.c` | Builds the certificate chains and raw public keys `../tests/RNLTestCertificates.pas` holds as vectors |
+| `makeaesgcmvectors.c` | Builds the AES-GCM vectors `../tests/RNLTestAESGCMVectors.pas` holds |
+| `makersavectors.c` | Builds the RSA keys, signatures and certificates `../tests/RNLTestRSAVectors.pas` holds |
+| `capturechain.c` | Captures a server's certificate chain into `../tests/RNLTestRealChains.pas` |
+| `tlsprobe.dpr` | Drives `TRNLTLS13Client` through a handshake and one HTTP request against any server, `openssl s_server` included |
+| `tlslive.dpr` | Runs `TRNLHTTPClient` against real servers and real failure cases, PASS or FAIL each |
 
 ## Why they exist at all
 
 The suite drives every client against a stub built out of RNL's own code. A handshake completing there
 proves the two halves agree with **each other** and says nothing about whether they agree with anybody
-else. These five are where the other end is a stranger.
+else. These are where the other end is a stranger.
 
 * `turnprobe` and `dtlsprobe` ask a real coturn, or anything else which will answer. `dtlsprobe` is
   the only thing which shows DTLS interoperability at all, and it has earned its keep twice: it found

@@ -1323,6 +1323,143 @@ type PRNLVersion=^TRNLVersion;
        class procedure SelfTest; static;
      end;
 
+     // Four blocks side by side, one bit plane per word. Bit j of word i is bit i of byte j, where the
+     // sixty four bytes are the four blocks interleaved the way TRNLAES.InterleaveIn lays them out.
+     PRNLAESBitslicedState=^TRNLAESBitslicedState;
+     TRNLAESBitslicedState=array[0..7] of TRNLUInt64;
+
+     // FIPS 197, encryption only, because counter mode and GCM never run the cipher backwards.
+     //
+     // The portable path is bitsliced, in the shape of Thomas Pornin's aes_ct64 from BearSSL, with the
+     // S-box as the 113 gate circuit of Boyar and Peralta. That is the whole reason it is bitsliced:
+     // the usual AES is four table lookups per round indexed by key dependent bytes, and which cache
+     // line a lookup touches is observable from another process on the same machine. Here there is
+     // no table and no branch on anything secret - the S-box is computed rather than looked up, on
+     // sixty four bytes at once, which is also what pays for the computing.
+     //
+     // The round keys are kept twice, once bitsliced for the path above and once in the byte order
+     // FIPS 197 prints them in, which is what the AES instructions of x86-64 and ARMv8 take.
+     PRNLAES=^TRNLAES;
+     TRNLAES=record
+      public
+       const BlockSize=16;
+             MaximumRounds=14;
+             // How many blocks the bitsliced path encrypts in one go
+             ParallelBlocks=4;
+      private
+       fRounds:TRNLSizeInt;
+       fBitslicedRoundKeys:array[0..((MaximumRounds+1)*8)-1] of TRNLUInt64;
+       fRoundKeys:array[0..((MaximumRounds+1)*BlockSize)-1] of TRNLUInt8;
+       // The S-box on all sixty four bytes of the state at once. Not a lookup: the circuit computes
+       // the inverse in GF(2^8) and the affine map behind it out of XOR, AND and NOT alone.
+       class procedure Substitute(var aState:TRNLAESBitslicedState); static;
+       // From four blocks of words to bit planes and back. It is its own inverse, which is why there
+       // is only the one.
+       class procedure Orthogonalize(var aState:TRNLAESBitslicedState); static;
+       class procedure InterleaveIn(out aLow,aHigh:TRNLUInt64;const aWords); static;
+       class procedure InterleaveOut(out aWords;const aLow,aHigh:TRNLUInt64); static;
+       // SubWord of the key schedule, through the same circuit as the rounds, so that expanding a key
+       // does not look anything up either
+       class function SubstituteWord(const aWord:TRNLUInt32):TRNLUInt32; static;
+       class procedure ShiftRows(var aState:TRNLAESBitslicedState); static;
+       class procedure MixColumns(var aState:TRNLAESBitslicedState); static;
+       procedure EncryptBitsliced(var aState:TRNLAESBitslicedState);
+       // Up to ParallelBlocks blocks; the unused slots are encrypted as well and thrown away, which
+       // costs nothing extra since the four go through the circuit together anyway
+       procedure EncryptBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
+       // The same, by whichever path is in use
+       procedure EncryptBlocks(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
+      public
+       // Whether this processor has the instructions the hardware path needs - on x86-64 AES-NI,
+       // PCLMULQDQ and SSSE3 together - and whether that path is in use. It is, wherever it is
+       // available; switching it off exists so that a test on a machine which has both paths can
+       // hold one against the other. Both paths give the same bytes, so switching while another
+       // thread encrypts changes its speed and nothing else.
+       class function HardwareAvailable:boolean; static;
+       class function HardwareInUse:boolean; static;
+       class procedure UseHardware(const aUse:boolean); static;
+       // 16, 24 or 32 bytes of key, and false for anything else
+       function Initialize(const aKey;const aKeySize:TRNLSizeInt):boolean;
+       procedure Clear;
+       procedure EncryptBlock(out aOutput;const aInput);
+       // The keystream of SP 800-38D section 6.5, XORed onto aInput. The counter is the last four
+       // bytes of aCounterBlock read as a big endian number, and it wraps there: GCM's inc32 never
+       // carries into the twelve bytes in front of it, which is where this differs from the counter
+       // mode most libraries call CTR. aCounterBlock comes back pointing at the next unused block.
+       // aOutput may be aInput.
+       procedure CounterMode(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aCounterBlock);
+       property Rounds:TRNLSizeInt read fRounds;
+       class procedure SelfTest; static;
+     end;
+
+     // The universal hash of GCM, SP 800-38D section 6.4, as multiplication in GF(2^128).
+     //
+     // Without tables, for the same reason as the cipher: the usual GHASH precomputes multiples of H
+     // and indexes them with data bytes. Here every product is an integer multiplication of operands
+     // with holes in them - three bits of zero after every one - so that the carries of the integer
+     // product land in the holes and the bits that count come out as a carry-less product. The idea
+     // is BearSSL's ctmul64. It is constant time on every 64 bit processor whose multiplier is,
+     // which is all of the ones this is built for; on a 32 bit target the 64 bit product is a
+     // library call, and whether that is constant time is up to the compiler.
+     PRNLGHASH=^TRNLGHASH;
+     TRNLGHASH=record
+      private
+       // H and the running value, each as two big endian halves, high one first in the name
+       fH1,fH0:TRNLUInt64;
+       fY1,fY0:TRNLUInt64;
+       class function MultiplyWithHoles(const aX,aY:TRNLUInt64):TRNLUInt64; static;
+       class function Reverse64(const aValue:TRNLUInt64):TRNLUInt64; static;
+       procedure MultiplyByH;
+       // Whole blocks, folded in one after the other by whichever path is in use
+       procedure UpdateBlocks(const aData;const aCountBlocks:TRNLSizeUInt);
+      public
+       procedure Initialize(const aH);
+       // Folds aData in as whole blocks, the last of them padded to sixteen bytes with zeros. The
+       // padding is per call, which is exactly what GCM wants: the associated data and the ciphertext
+       // are each padded on their own before the lengths go in.
+       procedure UpdatePadded(const aData;const aSize:TRNLSizeUInt);
+       procedure Finalize(out aValue);
+       procedure Clear;
+     end;
+
+     // SP 800-38D with a twelve byte nonce, which is the only length TLS uses and the only one for
+     // which the first counter block is the nonce itself rather than a hash of it.
+     //
+     // A context and not a set of class functions like TRNLChaCha20Poly1305, because AES has a key
+     // schedule and H has to be computed from the key: both are worth doing once per key rather than
+     // once per record.
+     PRNLAESGCM=^TRNLAESGCM;
+     TRNLAESGCM=record
+      public
+       const NonceSize=12;
+             TagSize=16;
+             // 2^32-2 blocks: the counter starts at two and must not come round to the one that
+             // masks the tag
+             MaximumPlainTextSize=TRNLUInt64($fffffffe)*16;
+      private
+       fAES:TRNLAES;
+       fH:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+       procedure ComputeTag(out aTag;
+                            const aNonce;
+                            const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                            const aCipherText;const aCipherTextSize:TRNLSizeUInt);
+      public
+       function Initialize(const aKey;const aKeySize:TRNLSizeInt):boolean;
+       procedure Clear;
+       // False only when the plaintext is longer than the counter can cover
+       function Encrypt(out aCipherText;out aTag;
+                        const aNonce;
+                        const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                        const aPlainText;const aPlainTextSize:TRNLSizeUInt):boolean;
+       // False, and aPlainText untouched, when the tag does not verify. Nothing is decrypted before
+       // it does.
+       function Decrypt(out aPlainText;
+                        const aNonce;const aTag;
+                        const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                        const aCipherText;const aCipherTextSize:TRNLSizeUInt):boolean;
+       class procedure SelfTest; static;
+     end;
+
      // What HMAC needs of a hash, and nothing else: three operations on an opaque context plus three
      // sizes. Handed over as plain procedural variables rather than as a generic type parameter,
      // because Delphi will not let a method be called on an unconstrained one and a record constraint
@@ -1459,6 +1596,9 @@ type PRNLVersion=^TRNLVersion;
      PRNLSHA384=^TRNLSHA384;
      TRNLSHA384=record
       public
+       // SHA-512's context with SHA-384's initial state and a truncated output, for HMAC and HKDF over
+       // SHA-384 - which TLS_AES_256_GCM_SHA384 runs its whole key schedule and transcript on
+       class function Descriptor:TRNLHashDescriptor; static;
        class procedure Process(out aHash;const aMessage;const aMessageSize:TRNLSizeUInt); static;
        class procedure SelfTest; static;
      end;
@@ -2214,6 +2354,99 @@ type PRNLVersion=^TRNLVersion;
        class procedure SelfTest; static;
      end;
 
+     // The digests RSA signatures are made with here. SHA-1 is deliberately not among them: no
+     // certificate a client meets today is signed with it below the root, and the root's own
+     // signature is never checked.
+     PRNLRSAHash=^TRNLRSAHash;
+     TRNLRSAHash=
+      (
+       RNL_RSA_HASH_SHA256,
+       RNL_RSA_HASH_SHA384,
+       RNL_RSA_HASH_SHA512
+      );
+
+     // An RSA public key and the one operation a verifier needs of it, RSAVP1 of RFC 8017 section
+     // 5.2.2: m = s^e mod n.
+     //
+     // Fixed width rather than allocated, in 32 bit limbs because that is the widest product Pascal
+     // has on every target. The arithmetic is Montgomery's, which avoids division altogether: the
+     // signature goes into Montgomery form by one multiplication with R^2 mod n, every square and
+     // multiply of the exponentiation is a Montgomery product, and one more with 1 brings the result
+     // back out.
+     //
+     // Nothing here is secret - the key is public and so is the signature - so the exponentiation does
+     // not need to hide its exponent, and does not. The final subtraction of each product is masked
+     // anyway, because it costs nothing and keeps the arithmetic fit for reuse.
+     PRNLRSAPublicKey=^TRNLRSAPublicKey;
+     TRNLRSAPublicKey=record
+      public
+       const // The primitive goes down to 1024 bits, because RFC 8448 signs with a key of that size
+             // and is the one published TLS trace there is. Whether such a key is acceptable is a
+             // policy question and answered elsewhere: TRNLX509 and the TLS client want 2048.
+             MinimumModulusBits=1024;
+             MaximumModulusBits=8192;
+             MaximumLimbs=MaximumModulusBits div 32;
+             MaximumModulusSize=MaximumModulusBits div 8;
+      public
+       type PLimbs=^TLimbs;
+            TLimbs=array[0..MaximumLimbs-1] of TRNLUInt32;
+      private
+       fModulus:TLimbs;
+       // R^2 mod n with R = 2^(32*fLimbs), which is what takes a number into Montgomery form
+       fRSquared:TLimbs;
+       // -n^-1 mod 2^32
+       fInverse:TRNLUInt32;
+       fLimbs:TRNLSizeInt;
+       fModulusBits:TRNLSizeInt;
+       fModulusSize:TRNLSizeInt;
+       fExponent:TRNLUInt32;
+       procedure MontgomeryMultiply(out aResult:TLimbs;const aLeft,aRight:TLimbs);
+      public
+       // The modulus and the exponent big endian, the way RSAPublicKey carries them as DER INTEGERs:
+       // leading zero bytes are allowed and skipped. False for a modulus which is even or outside
+       // the sizes above, and for an exponent which is even, below 3 or wider than 32 bits - which
+       // is where Windows and Go draw the line as well, and where no real key has ever been.
+       function Initialize(const aModulus;const aModulusSize:TRNLSizeInt;
+                           const aExponent;const aExponentSize:TRNLSizeInt):boolean;
+       // m = s^e mod n, both big endian and ModulusSize bytes long. False for a signature of any
+       // other length and for one which is not below the modulus, RFC 8017 section 5.2.2 step 1:
+       // s and s+n would otherwise both pass for the same signature.
+       function PublicOperation(out aMessage;const aSignature;const aSignatureSize:TRNLSizeInt):boolean;
+       procedure Clear;
+       property ModulusBits:TRNLSizeInt read fModulusBits;
+       property ModulusSize:TRNLSizeInt read fModulusSize;
+       property Exponent:TRNLUInt32 read fExponent;
+     end;
+
+     // The two signature schemes of RFC 8017 a TLS client meets: PKCS#1 v1.5 in certificate chains,
+     // PSS in the CertificateVerify of TLS 1.3, which forbids v1.5 there.
+     PRNLRSA=^TRNLRSA;
+     TRNLRSA=record
+      public
+       const MaximumDigestSize=64;
+      private
+       class function DigestSize(const aHash:TRNLRSAHash):TRNLSizeInt; static;
+       class procedure Digest(const aHash:TRNLRSAHash;out aDigest;const aData;const aDataSize:TRNLSizeInt); static;
+      public
+       // RSASSA-PKCS1-v1_5, RFC 8017 section 8.2.2, by building the one encoding which is right and
+       // comparing it with what the signature opens to - never by parsing that. A parser has to
+       // decide how much padding, which DigestInfo and what may follow the digest, and every one of
+       // those decisions has been a forgery at some point: Bleichenbacher's e = 3 attack of 2006
+       // lived entirely in a parser which stopped reading after the digest.
+       class function VerifyPKCS1v15(const aKey:TRNLRSAPublicKey;const aHash:TRNLRSAHash;
+                                     const aDigest;const aDigestSize:TRNLSizeInt;
+                                     const aSignature;const aSignatureSize:TRNLSizeInt):boolean; static;
+       // RSASSA-PSS, RFC 8017 section 8.1.2 with EMSA-PSS-VERIFY of section 9.1.2, MGF1 over the same
+       // digest as the message. The salt length is the caller's to say and not read out of the
+       // encoding: TLS 1.3 fixes it to the digest length (RFC 8446 section 4.2.3), and a verifier
+       // which takes whatever length it finds accepts signatures a TLS signer would never produce.
+       class function VerifyPSS(const aKey:TRNLRSAPublicKey;const aHash:TRNLRSAHash;
+                                const aDigest;const aDigestSize:TRNLSizeInt;
+                                const aSaltSize:TRNLSizeInt;
+                                const aSignature;const aSignatureSize:TRNLSizeInt):boolean; static;
+       class procedure SelfTest; static;
+     end;
+
      // A window into somebody else's DER, and nothing more. Nothing here allocates and nothing here
      // copies: entering a constructed value narrows the window instead of building a new buffer, so
      // a certificate is walked in place.
@@ -2296,7 +2529,13 @@ type PRNLVersion=^TRNLVersion;
       (
        RNL_X509_SIGNATURE_ALGORITHM_UNSUPPORTED,
        RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA256,
-       RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA384
+       RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA384,
+       // sha256WithRSAEncryption and its two siblings, RFC 4055 section 5, which is RSASSA-PKCS1-v1_5.
+       // RSASSA-PSS as a certificate signature (id-RSASSA-PSS with its parameters) is not among
+       // them: no public authority issues it, and its parameters are a negotiation of their own.
+       RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256,
+       RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384,
+       RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512
       );
 
      PRNLX509PublicKeyCurve=^TRNLX509PublicKeyCurve;
@@ -2345,6 +2584,19 @@ type PRNLVersion=^TRNLVersion;
        SignatureR:array[0..TRNLP384.ElementSize-1] of TRNLUInt8;
        SignatureS:array[0..TRNLP384.ElementSize-1] of TRNLUInt8;
        SignatureElementSize:TRNLSizeInt;
+       // Where the key is RSA rather than EC: windows onto the two INTEGERs of RSAPublicKey, modulus
+       // and public exponent, as they were encoded. Windows rather than copies because a modulus is
+       // up to a kilobyte and its width varies, which is the opposite of what the EC fields above are
+       // shaped for. PublicKeyCurve stays RNL_X509_PUBLIC_KEY_CURVE_UNSUPPORTED for such a key, so
+       // that nothing written for EC keys can take one for the other.
+       RSAModulus:PRNLUInt8Array;
+       RSAModulusSize:TRNLSizeInt;
+       RSAExponent:PRNLUInt8Array;
+       RSAExponentSize:TRNLSizeInt;
+       // The signature of a certificate signed with RSA: a window onto the contents of its BIT
+       // STRING. An ECDSA signature is decoded into SignatureR and SignatureS instead.
+       RSASignature:PRNLUInt8Array;
+       RSASignatureSize:TRNLSizeInt;
        NotBefore:TRNLInt64;
        NotAfter:TRNLInt64;
        Version:TRNLInt64;
@@ -2362,8 +2614,13 @@ type PRNLVersion=^TRNLVersion;
        class function ReadPublicKeyInfo(const aData;const aDataSize:TRNLSizeInt;
                                         out aCurve:TRNLX509PublicKeyCurve;
                                         out aPublicKey;
-                                        out aPublicKeySize:TRNLSizeInt):boolean; static;
+                                        out aPublicKeySize:TRNLSizeInt;
+                                        out aRSAModulus:PRNLUInt8Array;
+                                        out aRSAModulusSize:TRNLSizeInt;
+                                        out aRSAExponent:PRNLUInt8Array;
+                                        out aRSAExponentSize:TRNLSizeInt):boolean; static;
       public
+       function HasRSAPublicKey:boolean;
        // False for anything at all which does not add up, including an extension marked critical
        // which this code does not know. RFC 5280 section 4.2 is explicit about that one, and it is
        // the difference between ignoring a constraint and refusing to pretend it was honoured.
@@ -2426,6 +2683,10 @@ type PRNLVersion=^TRNLVersion;
              // something fails. It exists so that a peer cannot hand over a chain long enough to
              // make the work of checking it into the attack.
              MaximumChainLength=8;
+             // The smallest RSA key a certificate may be signed with. The CA/Browser Forum has
+             // required 2048 since 2014, and a 1024 bit key has been within reach of a determined
+             // attacker for longer than that. The RSA primitive itself goes lower, for RFC 8448.
+             MinimumRSAModulusBits=2048;
       public
        type PChainEntries=^TChainEntries;
             TChainEntries=array[0..MaximumChainLength-1] of TRNLX509ChainEntry;
@@ -2458,11 +2719,56 @@ type PRNLVersion=^TRNLVersion;
        // deployments have a trustworthy time source and some embedded targets have no clock at all.
        // Zero means no clock, and then a certificate with a validity period is refused rather than
        // waved through - what cannot be checked cannot be vouched for.
+       //
+       // The roots are an open array so that a fixed list of a few and a system store of a hundred and
+       // fifty go in the same way; aCountTrustedRoots says how many of it are used.
        class function VerifyChain(const aChain:TChainEntries;const aChainLength:TRNLSizeInt;
-                                  const aTrustedRoots:TChainEntries;const aCountTrustedRoots:TRNLSizeInt;
+                                  const aTrustedRoots:array of TRNLX509ChainEntry;const aCountTrustedRoots:TRNLSizeInt;
                                   const aHostName:TRNLRawByteString;
                                   const aNowSecondsSinceUnixEpoch:TRNLInt64;
                                   out aLeaf:TRNLX509Certificate):TRNLX509Verdict; static;
+       class procedure SelfTest; static;
+     end;
+
+     PRNLX509ChainEntryDynamicArray=^TRNLX509ChainEntryDynamicArray;
+     TRNLX509ChainEntryDynamicArray=array of TRNLX509ChainEntry;
+
+     // Trust anchors, as many as there are. The fixed list of TRNLX509.TChainEntries holds eight, which
+     // is plenty for a relay of one's own and nothing like the 113 to 150 roots an operating system
+     // trusts - and a client which downloads from the web has to trust what the web is signed by.
+     //
+     // Every root is kept as its own DER bytes and only taken in if the certificate reader can read it:
+     // a root which cannot be read cannot anchor anything, and keeping it would only make a store look
+     // larger than it is. The same bytes twice are kept once, because the system stores of several
+     // distributions list a root under two names.
+     //
+     // Read only once it is filled, so one store can serve every connection of a program at once.
+     TRNLX509TrustStore=class
+      private
+       fCertificates:array of TRNLUInt8DynamicArray;
+       fEntries:TRNLX509ChainEntryDynamicArray;
+       fCount:TRNLSizeInt;
+       function GetEntry(const aIndex:TRNLSizeInt):TRNLX509ChainEntry;
+      public
+       constructor Create; reintroduce;
+       destructor Destroy; override;
+       procedure Clear;
+       // One certificate in DER. False when it does not parse or is there already.
+       function Add(const aData;const aDataSize:TRNLSizeInt):boolean;
+       // Every CERTIFICATE and TRUSTED CERTIFICATE block of a PEM text, RFC 7468, and how many of them
+       // were taken. The OpenSSL TRUSTED form carries settings behind the certificate, which are left
+       // where they are: trust here is being in the store, not a flag.
+       function AddPEM(const aText:TRNLRawByteString):TRNLSizeInt;
+       // A file in PEM or in DER, whichever it turns out to be
+       function AddFile(const aFileName:string):TRNLSizeInt;
+       // Every file in a directory whose name matches aMask, as AddFile reads them
+       function AddDirectory(const aDirectory:string;const aMask:string='*'):TRNLSizeInt;
+       // The operating system's own anchors. On Linux, the BSDs and Android the first bundle of the
+       // well known places, else a directory of single certificates; on macOS /etc/ssl/cert.pem; on
+       // Windows the ROOT store, read through crypt32 for its certificates and nothing else.
+       function AddSystemRoots:TRNLSizeInt;
+       property Count:TRNLSizeInt read fCount;
+       property Entries[const aIndex:TRNLSizeInt]:TRNLX509ChainEntry read GetEntry; default;
        class procedure SelfTest; static;
      end;
 
@@ -2505,6 +2811,9 @@ type PRNLVersion=^TRNLVersion;
        NowSecondsSinceUnixEpoch:TRNLInt64;
        TrustedRoots:TRNLX509.TChainEntries;
        CountTrustedRoots:TRNLSizeInt;
+       // A store of roots on top of TrustedRoots, and not owned: the caller keeps it alive for as long
+       // as this verification is used. Nil means TrustedRoots alone.
+       TrustStore:TRNLX509TrustStore;
        Fingerprints:array[0..MaximumFingerprints-1] of TFingerprint;
        CountFingerprints:TRNLSizeInt;
        // Whether a bare public key of RFC 7250 may stand in for the certificate, which is only ever
@@ -2520,7 +2829,11 @@ type PRNLVersion=^TRNLVersion;
        procedure InitializeChain(const aHostName:TRNLRawByteString;
                                  const aTrustedRoots:TRNLX509.TChainEntries;
                                  const aCountTrustedRoots:TRNLSizeInt;
-                                 const aNowSecondsSinceUnixEpoch:TRNLInt64);
+                                 const aNowSecondsSinceUnixEpoch:TRNLInt64); overload;
+       // The same with a whole store of roots, which is what a client of the public web wants
+       procedure InitializeChain(const aHostName:TRNLRawByteString;
+                                 const aTrustStore:TRNLX509TrustStore;
+                                 const aNowSecondsSinceUnixEpoch:TRNLInt64); overload;
        // More than one, because a certificate is replaced eventually and both have to be accepted
        // for as long as the changeover lasts
        procedure InitializeFingerprints;
@@ -2970,7 +3283,11 @@ type PRNLVersion=^TRNLVersion;
        RNL_DTLS12_CLIENT_FAILURE_BAD_FINISHED,
        // A derivation or a build which could not be carried out, which is this code's own fault and
        // not the peer's
-       RNL_DTLS12_CLIENT_FAILURE_INTERNAL
+       RNL_DTLS12_CLIENT_FAILURE_INTERNAL,
+       // The peer answered, but not in the version this client speaks - a TLS server which only knows
+       // 1.2 answers a 1.3 ClientHello with a 1.2 ServerHello. Told apart from a malformed message,
+       // because the remedy is a different server and not a bug report.
+       RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_VERSION
       );
 
      PRNLDTLS12ClientState=^TRNLDTLS12ClientState;
@@ -3451,6 +3768,11 @@ type PRNLVersion=^TRNLVersion;
              // and TRNLX509Certificate knows EC keys on these two curves and nothing else.
              SIGNATURE_ECDSA_SECP256R1_SHA256=TRNLUInt16($0403);
              SIGNATURE_ECDSA_SECP384R1_SHA384=TRNLUInt16($0503);
+             // RSASSA-PSS with an rsaEncryption key, RFC 8446 section 4.2.3. Offered by the TLS client
+             // only; listed here because the CertificateVerify both share knows them.
+             SIGNATURE_RSA_PSS_RSAE_SHA256=TRNLUInt16($0804);
+             SIGNATURE_RSA_PSS_RSAE_SHA384=TRNLUInt16($0805);
+             SIGNATURE_RSA_PSS_RSAE_SHA512=TRNLUInt16($0806);
              EXTENSION_SERVER_NAME=TRNLUInt16(0);
              EXTENSION_SUPPORTED_GROUPS=TRNLUInt16(10);
              EXTENSION_SIGNATURE_ALGORITHMS=TRNLUInt16(13);
@@ -3494,7 +3816,9 @@ type PRNLVersion=^TRNLVersion;
                $07,$9e,$09,$e2,$c8,$a8,$33,$9c
               );
              MaximumKeyShareSize=TRNLP384.PointSize;
-             MaximumCookieSize=256;
+             // OpenSSL's stateless cookie is around a hundred bytes; the field allows 2^16-1, and a
+             // kilobyte is a bound which no real server comes near
+             MaximumCookieSize=1024;
       public
        LegacyVersion:TRNLUInt16;
        Random_:array[0..TRNLDTLS13ClientHello.RandomSize-1] of TRNLUInt8;
@@ -3510,6 +3834,15 @@ type PRNLVersion=^TRNLVersion;
        Cookie:array[0..MaximumCookieSize-1] of TRNLUInt8;
        CookieSize:TRNLSizeInt;
        IsHelloRetryRequest:boolean;
+       // What the server echoes of the client's legacy_session_id. DTLS 1.3 sends none; TLS 1.3 clients
+       // send 32 random bytes for the sake of middleboxes, and RFC 8446 section 4.1.3 makes the client
+       // check that exactly those come back.
+       LegacySessionIDEcho:array[0..31] of TRNLUInt8;
+       LegacySessionIDEchoSize:TRNLSizeInt;
+       // An extension other than the three a ServerHello can carry here. Read past rather than refused,
+       // because which extensions are acceptable is the client's business, and a client which offered
+       // none of them has to answer with unsupported_extension.
+       HasOtherExtensions:boolean;
        function Parse(const aData;const aDataSize:TRNLSizeInt):boolean;
        class procedure SelfTest; static;
      end;
@@ -3558,7 +3891,8 @@ type PRNLVersion=^TRNLVersion;
              ClientContext=TRNLRawByteString('TLS 1.3, client CertificateVerify');
              // The longest context above, a zero byte, and a SHA-384 transcript
              MaximumSignedContentSize=64+64+1+64;
-             MaximumSignatureSize=512;
+             // An RSA signature is as wide as the modulus, up to 8192 bits
+             MaximumSignatureSize=TRNLRSAPublicKey.MaximumModulusSize;
       public
        Algorithm:TRNLUInt16;
        Signature:array[0..MaximumSignatureSize-1] of TRNLUInt8;
@@ -3575,9 +3909,15 @@ type PRNLVersion=^TRNLVersion;
        // The key comes out of the certificate the peer presented, and the curve of that key has to
        // agree with the algorithm the peer named - a P-384 key with ecdsa_secp256r1_sha256 is a
        // mismatch and not a detail.
+       //
+       // With aMinimumRSAModulusBits above zero the three rsa_pss_rsae schemes are taken as well, over an
+       // RSA key in the certificate at least that wide, with a salt as long as the digest as RFC 8446
+       // section 4.2.3 demands. Zero leaves RSA out, which is what the DTLS clients do: they offer no
+       // RSA scheme, and a signature in one they did not offer is not theirs to accept.
        function VerifyWith(const aCertificate:TRNLX509Certificate;
                            const aTranscriptHash;
-                           const aTranscriptHashSize:TRNLSizeInt):boolean;
+                           const aTranscriptHashSize:TRNLSizeInt;
+                           const aMinimumRSAModulusBits:TRNLSizeInt=0):boolean;
        class procedure SelfTest; static;
      end;
 
@@ -3815,6 +4155,365 @@ type PRNLVersion=^TRNLVersion;
        property Failure:TRNLDTLS12ClientFailure read fFailure;
        property AlertDescription:TRNLUInt8 read fAlertDescription;
        property CertificateVerdict:TRNLX509Verdict read fCertificateVerdict;
+
+     end;
+
+     // The three cipher suites of RFC 8446 appendix B.4 a TLS 1.3 client meets, and what each is made
+     // of. TLS_AES_128_GCM_SHA256 is the one RFC 8446 section 9.1 makes every server implement, so
+     // with it alone this client reaches everything; the other two are here because a server picks.
+     PRNLTLS13CipherSuite=^TRNLTLS13CipherSuite;
+     TRNLTLS13CipherSuite=record
+      public
+       const AES_128_GCM_SHA256=TRNLUInt16($1301);
+             AES_256_GCM_SHA384=TRNLUInt16($1302);
+             CHACHA20_POLY1305_SHA256=TRNLUInt16($1303);
+      public
+       class function Supported(const aCipherSuite:TRNLUInt16):boolean; static;
+       class function KeySize(const aCipherSuite:TRNLUInt16):TRNLSizeInt; static;
+       class function Descriptor(const aCipherSuite:TRNLUInt16):TRNLHashDescriptor; static;
+     end;
+
+     // One direction of protection under one traffic secret: the AEAD of the suite, its key and IV
+     // from RFC 8446 section 7.3, and the sequence number which section 5.3 makes the nonce out of.
+     // Over a stream the sequence number never travels - both ends count - which is the difference
+     // from DTLS that the whole record layer below follows from.
+     PRNLTLS13AEAD=^TRNLTLS13AEAD;
+     TRNLTLS13AEAD=record
+      public
+       const TagSize=16;
+             IVSize=12;
+             MaximumKeySize=32;
+      private
+       fCipherSuite:TRNLUInt16;
+       fKey:array[0..MaximumKeySize-1] of TRNLUInt8;
+       fIV:array[0..IVSize-1] of TRNLUInt8;
+       fGCM:TRNLAESGCM;
+       fSequenceNumber:TRNLUInt64;
+       fReady:boolean;
+       procedure BuildNonce(out aNonce);
+      public
+       // key = HKDF-Expand-Label(secret, "key", "", key_length), iv the same with "iv", both over the
+       // suite's own hash. The sequence number starts again at zero, as it does with every new secret.
+       function Initialize(const aCipherSuite:TRNLUInt16;
+                           const aTrafficSecret;const aTrafficSecretSize:TRNLSizeInt):boolean;
+       // Both use the current sequence number and move it on, so a record which failed to open has
+       // still used up its number - which is right, because the connection is over after it anyway
+       function Seal(out aCipherText;out aTag;
+                     const aAdditionalData;const aAdditionalDataSize:TRNLSizeInt;
+                     const aPlainText;const aPlainTextSize:TRNLSizeInt):boolean;
+       function Open(out aPlainText;const aTag;
+                     const aAdditionalData;const aAdditionalDataSize:TRNLSizeInt;
+                     const aCipherText;const aCipherTextSize:TRNLSizeInt):boolean;
+       procedure Clear;
+       property CipherSuite:TRNLUInt16 read fCipherSuite;
+       property SequenceNumber:TRNLUInt64 read fSequenceNumber;
+       property Ready:boolean read fReady;
+     end;
+
+     // RFC 8446 section 5.2 over a stream. Every protected record looks the same from outside -
+     // application_data, legacy version 0x0303 - and carries its real content type as the last
+     // non-zero byte inside, behind any padding. The five byte header is the additional data.
+     PRNLTLS13Record=^TRNLTLS13Record;
+     TRNLTLS13Record=record
+      public
+       const CONTENT_TYPE_CHANGE_CIPHER_SPEC=TRNLUInt8(20);
+             CONTENT_TYPE_ALERT=TRNLUInt8(21);
+             CONTENT_TYPE_HANDSHAKE=TRNLUInt8(22);
+             CONTENT_TYPE_APPLICATION_DATA=TRNLUInt8(23);
+             HeaderSize=5;
+             LegacyRecordVersion=TRNLUInt16($0303);
+             // RFC 8446 section 5.1, and 5.2 for the 256 bytes of expansion a protected record may
+             // add on top: the inner type, padding and the tag
+             MaximumPlainTextSize=16384;
+             MaximumCipherTextSize=16384+256;
+             MaximumRecordSize=HeaderSize+MaximumCipherTextSize;
+      public
+       // Writes HeaderSize+aContentSize+1+TagSize bytes. No padding: nothing this client sends is worth
+       // hiding the length of.
+       class function Protect(out aRecord;out aRecordSize:TRNLSizeInt;
+                              const aMaximumRecordSize:TRNLSizeInt;
+                              var aAEAD:TRNLTLS13AEAD;
+                              const aContentType:TRNLUInt8;
+                              const aContent;const aContentSize:TRNLSizeInt):boolean; static;
+       // One whole protected record, header included. aContent has to be able to take
+       // MaximumCipherTextSize bytes. False for anything at all which does not add up, without saying
+       // which, for the same reason as TRNLDTLSRecord.Unprotect.
+       class function Unprotect(out aContent;out aContentSize:TRNLSizeInt;
+                                out aContentType:TRNLUInt8;
+                                var aAEAD:TRNLTLS13AEAD;
+                                const aRecord;const aRecordSize:TRNLSizeInt):boolean; static;
+       class procedure SelfTest; static;
+     end;
+
+     // The running transcript over whichever hash the cipher suite names. That is not known until the
+     // ServerHello arrives, so the caller keeps the ClientHello and feeds it in then - and after a
+     // HelloRetryRequest starts over from a message_hash of it, RFC 8446 section 4.4.1.
+     //
+     // Whole handshake messages go in, four byte header and all, exactly as they travelled: over a
+     // stream the transcript is the messages as written, without DTLS's fields to leave out.
+     PRNLTLS13Transcript=^TRNLTLS13Transcript;
+     TRNLTLS13Transcript=record
+      public
+       const TYPE_MESSAGE_HASH=TRNLUInt8(254);
+             MaximumHashSize=64;
+      private
+       fDescriptor:TRNLHashDescriptor;
+       fContext:array[0..TRNLHashDescriptor.MaximumContextSize-1] of TRNLUInt8;
+      public
+       function Initialize(const aDescriptor:TRNLHashDescriptor):boolean;
+       // Starts over with one synthetic message carrying the hash of the first ClientHello
+       procedure Restart(const aFirstClientHello;const aFirstClientHelloSize:TRNLSizeInt);
+       procedure Add(const aMessage;const aMessageSize:TRNLSizeInt);
+       // The hash as it stands, without disturbing the running one
+       procedure Snapshot(out aHash);
+       function HashSize:TRNLSizeInt;
+       procedure Clear;
+       class procedure SelfTest; static;
+     end;
+
+     // The TLS 1.3 ClientHello, which is not the DTLS one: no cookie field in the body, legacy_version
+     // 0x0303, 1.3 as 0x0304 in supported_versions, and a 32 byte legacy_session_id. That last one is
+     // RFC 8446 appendix D.4's middlebox compatibility mode: with it, the handshake looks to a box in
+     // the path like a TLS 1.2 session resumption, which is the only reason boxes which never heard of
+     // 1.3 let it through. Every browser sends one.
+     PRNLTLS13ClientHello=^TRNLTLS13ClientHello;
+     TRNLTLS13ClientHello=record
+      public
+       const RandomSize=32;
+             LegacySessionIDSize=32;
+             VERSION_TLS12=TRNLUInt16($0303);
+             VERSION_TLS13=TRNLUInt16($0304);
+             EXTENSION_SERVER_NAME=TRNLUInt16(0);
+             EXTENSION_SUPPORTED_GROUPS=TRNLUInt16(10);
+             EXTENSION_SIGNATURE_ALGORITHMS=TRNLUInt16(13);
+             EXTENSION_APPLICATION_LAYER_PROTOCOL_NEGOTIATION=TRNLUInt16(16);
+             EXTENSION_SUPPORTED_VERSIONS=TRNLUInt16(43);
+             EXTENSION_COOKIE=TRNLUInt16(44);
+             EXTENSION_KEY_SHARE=TRNLUInt16(51);
+             // RSASSA-PKCS1-v1_5, which TLS 1.3 allows in certificates and forbids in the
+             // CertificateVerify. Offered because almost every chain on the web is signed that way.
+             SIGNATURE_RSA_PKCS1_SHA256=TRNLUInt16($0401);
+             SIGNATURE_RSA_PKCS1_SHA384=TRNLUInt16($0501);
+             SIGNATURE_RSA_PKCS1_SHA512=TRNLUInt16($0601);
+             MaximumProtocols=8;
+      public
+       // aProtocols is a comma separated list of ALPN protocol names, http/1.1 for instance, and empty
+       // for no ALPN at all. aPreferAESGCM puts the AES suites first, which is right where AES is in
+       // hardware and wrong where it is not - ChaCha20 is the faster of the two in plain Pascal.
+       class function Write_(out aBody;out aBodySize:TRNLSizeInt;
+                             const aMaximumBodySize:TRNLSizeInt;
+                             const aRandom;
+                             const aLegacySessionID;
+                             const aPreferAESGCM:boolean;
+                             const aX25519PublicKey;
+                             const aSecp256r1PublicKey;const aSecp256r1PublicKeySize:TRNLSizeInt;
+                             const aCookie;const aCookieSize:TRNLSizeInt;
+                             const aServerName:TRNLRawByteString;
+                             const aProtocols:TRNLRawByteString):boolean; static;
+       // Whether a name may go into server_name: RFC 6066 section 3 leaves IP addresses out
+       class function IsHostName(const aName:TRNLRawByteString):boolean; static;
+       // Whether aProtocol is one of the comma separated aProtocols
+       class function OffersProtocol(const aProtocols,aProtocol:TRNLRawByteString):boolean; static;
+       class procedure SelfTest; static;
+     end;
+
+     // RFC 8446 section 4.3.1, the first thing a server says under encryption. Taken apart without
+     // judging, like the ServerHello: which extensions may appear depends on what was offered.
+     PRNLTLS13EncryptedExtensions=^TRNLTLS13EncryptedExtensions;
+     TRNLTLS13EncryptedExtensions=record
+      public
+       HasServerName:boolean;
+       HasSupportedGroups:boolean;
+       HasProtocol:boolean;
+       Protocol:TRNLRawByteString;
+       // Anything but the three above, none of which this client asks for
+       HasOtherExtensions:boolean;
+       // False for anything which does not add up, an extension twice included, and an ALPN answer
+       // with other than exactly one name in it, RFC 7301 section 3.1
+       function Parse(const aData;const aDataSize:TRNLSizeInt):boolean;
+     end;
+
+     PRNLTLS13ClientState=^TRNLTLS13ClientState;
+     TRNLTLS13ClientState=
+      (
+       RNL_TLS13_CLIENT_STATE_IDLE,
+       RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_HELLO,
+       RNL_TLS13_CLIENT_STATE_AWAITING_ENCRYPTED_EXTENSIONS,
+       RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE,
+       RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE_VERIFY,
+       RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_FINISHED,
+       RNL_TLS13_CLIENT_STATE_ESTABLISHED,
+       // The peer sent close_notify: nothing more will come, though this side may still send
+       RNL_TLS13_CLIENT_STATE_CLOSED,
+       RNL_TLS13_CLIENT_STATE_FAILED
+      );
+
+     // The client half of TLS 1.3 over a byte stream, RFC 8446. The same shape as the two DTLS clients
+     // next to it - no socket, no thread, no clock - only with bytes in and bytes out instead of
+     // datagrams: whatever arrived on the connection goes into ProcessIncoming in whatever pieces it
+     // came, and whatever PopOutgoing hands out goes onto the connection. TCP does the ordering and
+     // the retransmission DTLS has to do itself, so there is nothing here that a timer would drive.
+     //
+     // What it does: x25519 and secp256r1 both offered, the three suites, ECDSA over P-256 and P-384
+     // and RSA-PSS in the CertificateVerify, chains in either, a HelloRetryRequest with a cookie,
+     // KeyUpdate in both directions, close_notify. What it deliberately does not: resumption, PSK and
+     // early data (a NewSessionTicket is read past), client certificates beyond saying it has none,
+     // and post-handshake authentication.
+     TRNLTLS13Client=class
+      public
+       const // RFC 8446 section 4: 2^24-1 is what the length field allows, and a certificate chain is
+             // the largest thing a server sends. A real one is a few kilobytes; this leaves room for
+             // eight certificates of 16 KB without letting a server make the client buffer 16 MB.
+             MaximumHandshakeMessageSize=131072;
+             ALERT_LEVEL_WARNING=TRNLUInt8(1);
+             ALERT_LEVEL_FATAL=TRNLUInt8(2);
+             ALERT_CLOSE_NOTIFY=TRNLUInt8(0);
+             ALERT_UNEXPECTED_MESSAGE=TRNLUInt8(10);
+             ALERT_BAD_RECORD_MAC=TRNLUInt8(20);
+             ALERT_RECORD_OVERFLOW=TRNLUInt8(22);
+             ALERT_HANDSHAKE_FAILURE=TRNLUInt8(40);
+             ALERT_BAD_CERTIFICATE=TRNLUInt8(42);
+             ALERT_ILLEGAL_PARAMETER=TRNLUInt8(47);
+             ALERT_DECODE_ERROR=TRNLUInt8(50);
+             ALERT_DECRYPT_ERROR=TRNLUInt8(51);
+             ALERT_PROTOCOL_VERSION=TRNLUInt8(70);
+             ALERT_INTERNAL_ERROR=TRNLUInt8(80);
+             ALERT_USER_CANCELED=TRNLUInt8(90);
+             ALERT_UNSUPPORTED_EXTENSION=TRNLUInt8(110);
+             TYPE_CLIENT_HELLO=TRNLUInt8(1);
+             TYPE_SERVER_HELLO=TRNLUInt8(2);
+             TYPE_NEW_SESSION_TICKET=TRNLUInt8(4);
+             TYPE_ENCRYPTED_EXTENSIONS=TRNLUInt8(8);
+             TYPE_CERTIFICATE=TRNLUInt8(11);
+             TYPE_CERTIFICATE_REQUEST=TRNLUInt8(13);
+             TYPE_CERTIFICATE_VERIFY=TRNLUInt8(15);
+             TYPE_FINISHED=TRNLUInt8(20);
+             TYPE_KEY_UPDATE=TRNLUInt8(24);
+      private
+
+       fRandomGenerator:TRNLRandomGenerator;
+       fServerName:TRNLRawByteString;
+       fVerification:TRNLDTLSVerification;
+       fProtocols:TRNLRawByteString;
+
+       fState:TRNLTLS13ClientState;
+       fFailure:TRNLDTLS12ClientFailure;
+       fAlertDescription:TRNLUInt8;
+       fSentAlertDescription:TRNLUInt8;
+       fCertificateVerdict:TRNLX509Verdict;
+       fCipherSuite:TRNLUInt16;
+       fProtocol:TRNLRawByteString;
+
+       fClientRandom:array[0..TRNLTLS13ClientHello.RandomSize-1] of TRNLUInt8;
+       fLegacySessionID:array[0..TRNLTLS13ClientHello.LegacySessionIDSize-1] of TRNLUInt8;
+       fX25519PublicKey:TRNLKey;
+       fX25519PrivateKey:TRNLKey;
+       fSecp256r1PrivateKey:array[0..TRNLP256.ElementSize-1] of TRNLUInt8;
+       fSecp256r1PublicKey:array[0..TRNLP256.PointSize-1] of TRNLUInt8;
+
+       // The ClientHello as it was sent, header included, because the transcript can only start once
+       // the ServerHello has said which hash it runs on
+       fClientHello:TRNLUInt8DynamicArray;
+       fClientHelloSize:TRNLSizeInt;
+       fHelloRetried:boolean;
+       fRetryCipherSuite:TRNLUInt16;
+       fSentChangeCipherSpec:boolean;
+
+       fTranscript:TRNLTLS13Transcript;
+       fKeySchedule:TRNLDTLS13KeySchedule;
+       fHashSize:TRNLSizeInt;
+       fReadAEAD:TRNLTLS13AEAD;
+       fWriteAEAD:TRNLTLS13AEAD;
+
+       // The Certificate message is kept, because every pointer in fLeafCertificate is a window into
+       // it and the CertificateVerify after it needs the key
+       fCertificateMessage:TRNLUInt8DynamicArray;
+       fLeafCertificate:TRNLX509Certificate;
+       fCertificateRequested:boolean;
+       fCertificateRequestContext:TRNLUInt8DynamicArray;
+       fCertificateRequestContextSize:TRNLSizeInt;
+
+       fIncoming:TRNLUInt8DynamicArray;
+       fIncomingSize:TRNLSizeInt;
+       fHandshake:TRNLUInt8DynamicArray;
+       fHandshakeSize:TRNLSizeInt;
+       fOutgoing:TRNLUInt8DynamicArray;
+       fOutgoingSize:TRNLSizeInt;
+       fReceived:TRNLUInt8DynamicArray;
+       fReceivedHead:TRNLSizeInt;
+       fReceivedSize:TRNLSizeInt;
+       fRecordContent:TRNLUInt8DynamicArray;
+
+       fCountKeyUpdatesReceived:TRNLSizeInt;
+       fSentCloseNotify:boolean;
+
+       procedure Append(var aBuffer:TRNLUInt8DynamicArray;var aSize:TRNLSizeInt;
+                        const aData;const aDataSize:TRNLSizeInt);
+       procedure Consume(var aBuffer:TRNLUInt8DynamicArray;var aSize:TRNLSizeInt;
+                         const aCount:TRNLSizeInt);
+       procedure Fail(const aFailure:TRNLDTLS12ClientFailure;const aAlertDescription:TRNLUInt8);
+       function QueuePlainRecord(const aContentType:TRNLUInt8;const aLegacyVersion:TRNLUInt16;
+                                 const aContent;const aContentSize:TRNLSizeInt):boolean;
+       function QueueProtectedRecord(const aContentType:TRNLUInt8;
+                                     const aContent;const aContentSize:TRNLSizeInt):boolean;
+       function QueueHandshakeMessage(const aMessageType:TRNLUInt8;
+                                      const aBody;const aBodySize:TRNLSizeInt;
+                                      const aProtected:boolean;
+                                      const aIntoTranscript:boolean):boolean;
+       procedure QueueAlert(const aLevel,aDescription:TRNLUInt8);
+       function SendClientHello(const aCookie;const aCookieSize:TRNLSizeInt):boolean;
+       function SendChangeCipherSpecOnce:boolean;
+       procedure ProcessRecords;
+       procedure HandleAlert(const aContent;const aContentSize:TRNLSizeInt);
+       procedure ProcessHandshakeMessages;
+       procedure HandleHandshakeMessage(const aMessageType:TRNLUInt8;
+                                        const aMessage;const aMessageSize:TRNLSizeInt;
+                                        const aBody;const aBodySize:TRNLSizeInt);
+       function HandleServerHello(const aMessage;const aMessageSize:TRNLSizeInt;
+                                  const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleEncryptedExtensions(const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleCertificateRequest(const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleCertificate(const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleCertificateVerify(const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleServerFinished(const aMessage;const aMessageSize:TRNLSizeInt;
+                                     const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function HandleKeyUpdate(const aBody;const aBodySize:TRNLSizeInt):boolean;
+       function NextTrafficSecret(var aSecret):boolean;
+
+      public
+
+       // aProtocols is what goes into ALPN, comma separated, or empty for none
+       constructor Create(const aRandomGenerator:TRNLRandomGenerator;
+                          const aServerName:TRNLRawByteString;
+                          const aVerification:TRNLDTLSVerification;
+                          const aProtocols:TRNLRawByteString=''); reintroduce;
+       destructor Destroy; override;
+
+       procedure Start;
+       // Whatever came off the connection, in whatever pieces it came
+       procedure ProcessIncoming(const aData;const aDataSize:TRNLSizeInt);
+       // What has to go onto the connection next. Returns how many bytes were handed out.
+       function PopOutgoing(out aData;const aMaximumDataSize:TRNLSizeInt):TRNLSizeInt;
+       function OutgoingSize:TRNLSizeInt;
+       // False unless the handshake is complete and the connection is not failed
+       function Send(const aData;const aDataSize:TRNLSizeInt):boolean;
+       // What arrived as application data, in order. Returns how many bytes were handed out.
+       function PopApplicationData(out aData;const aMaximumDataSize:TRNLSizeInt):TRNLSizeInt;
+       function ApplicationDataSize:TRNLSizeInt;
+       // Sends close_notify. Whatever is still in the outgoing queue goes out before it.
+       procedure Close;
+
+       property State:TRNLTLS13ClientState read fState;
+       property Failure:TRNLDTLS12ClientFailure read fFailure;
+       // The alert the peer sent, meaningful when Failure is RNL_DTLS12_CLIENT_FAILURE_ALERT
+       property AlertDescription:TRNLUInt8 read fAlertDescription;
+       // The alert this client sent when it failed, zero when it sent none
+       property SentAlertDescription:TRNLUInt8 read fSentAlertDescription;
+       property CertificateVerdict:TRNLX509Verdict read fCertificateVerdict;
+       property CipherSuite:TRNLUInt16 read fCipherSuite;
+       // The ALPN protocol the server chose, empty when it chose none
+       property Protocol:TRNLRawByteString read fProtocol;
+       property KeyUpdatesReceived:TRNLSizeInt read fCountKeyUpdatesReceived;
 
      end;
 
@@ -5455,6 +6154,7 @@ type PRNLVersion=^TRNLVersion;
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CHECKSUMS,
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CURVE25519,
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_NIST_CURVES,
+       RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_RSA,
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CERTIFICATES,
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CIPHERS,
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_HASHES,
@@ -5463,7 +6163,10 @@ type PRNLVersion=^TRNLVersion;
        // recipe made of the pieces above - but both are checked the same way and by the same
        // harness, so they are one more group rather than a second mechanism.
        RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_ENCODINGS_AND_CREDENTIALS,
-       RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_RECORD_LAYERS
+       RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_RECORD_LAYERS,
+       // Not cryptography either: URL resolution and the HTTP/1.1 response framing, checked by the same
+       // harness for the same reason as the encodings above
+       RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_HTTP
       );
 
      TRNLInstance=class
@@ -8511,6 +9214,284 @@ type PRNLVersion=^TRNLVersion;
        property BackLog:TRNLInt32 read fBackLog write fBackLog;
      end;
 {$endif}
+
+type // A URL of the two schemes this client speaks, taken apart. No user information, no IDNA: a host
+     // name with anything but ASCII in it is a host name this client cannot ask DNS for, and a URL
+     // with credentials in it is a URL which leaks them into every log it passes.
+     PRNLHTTPURL=^TRNLHTTPURL;
+     TRNLHTTPURL=record
+      public
+       // 'http' or 'https', in lower case
+       Scheme:TRNLRawByteString;
+       // Without the brackets an IPv6 literal is written with in a URL
+       Host:TRNLRawByteString;
+       Port:TRNLUInt16;
+       // Path and query, never empty - '/' where the URL had none. The fragment is dropped: it never
+       // leaves the client.
+       Path:TRNLRawByteString;
+       function Parse(const aURL:TRNLRawByteString):boolean;
+       function IsSecure:boolean;
+       // What goes into the Host header: brackets for IPv6, the port only where it is not the default
+       function Authority:TRNLRawByteString;
+       function ToString:TRNLRawByteString;
+       // RFC 3986 section 5.2: a reference, which a Location header is, resolved against the URL it
+       // came from. Generic over any scheme, which is what lets RFC 3986's own examples check it.
+       class function Resolve(const aBase,aReference:TRNLRawByteString):TRNLRawByteString; static;
+       class procedure SelfTest; static;
+     end;
+
+     TRNLHTTPBodyProcedure=procedure(const aData;const aDataSize:TRNLSizeInt) of object;
+
+     PRNLHTTPResponseParserState=^TRNLHTTPResponseParserState;
+     TRNLHTTPResponseParserState=
+      (
+       RNL_HTTP_RESPONSE_PARSER_STATE_STATUS_LINE,
+       RNL_HTTP_RESPONSE_PARSER_STATE_HEADERS,
+       RNL_HTTP_RESPONSE_PARSER_STATE_BODY_BY_LENGTH,
+       RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_SIZE,
+       RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA,
+       RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA_END,
+       RNL_HTTP_RESPONSE_PARSER_STATE_TRAILERS,
+       RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE,
+       RNL_HTTP_RESPONSE_PARSER_STATE_DONE,
+       RNL_HTTP_RESPONSE_PARSER_STATE_FAILED
+      );
+
+     // One HTTP/1.1 response, read from bytes in whatever pieces they come, RFC 9112. The body goes to
+     // a procedure as it arrives instead of into memory, because what this client is for is
+     // downloads of several gigabytes.
+     //
+     // Where the message ends is the part a parser gets wrong, and RFC 9112 section 6.3 is followed to
+     // the letter: no body after HEAD and for 1xx, 204 and 304; Transfer-Encoding over Content-Length,
+     // and a connection which carried both is not used again; differing Content-Lengths are refused;
+     // and a body with neither ends when the connection does, which then cannot be reused either.
+     // Interim 1xx responses are read past to the real one.
+     TRNLHTTPResponseParser=class
+      public
+       const MaximumLineSize=16384;
+             MaximumHeaderBytes=131072;
+             MaximumHeaders=256;
+      private
+       fState:TRNLHTTPResponseParserState;
+       fHeadRequest:boolean;
+       fLine:TRNLRawByteString;
+       fHeaderBytes:TRNLSizeInt;
+       fRemaining:TRNLInt64;
+       fFailure:TRNLRawByteString;
+       fStatusCode:TRNLInt32;
+       fReason:TRNLRawByteString;
+       fMinorVersion:TRNLInt32;
+       fHeaderNames:array of TRNLRawByteString;
+       fHeaderValues:array of TRNLRawByteString;
+       fCountHeaders:TRNLSizeInt;
+       fContentLength:TRNLInt64;
+       fChunked:boolean;
+       fReusable:boolean;
+       fBodyReceived:TRNLInt64;
+       procedure Fail(const aReason:TRNLRawByteString);
+       function TakeLine(const aData:PRNLUInt8Array;const aDataSize:TRNLSizeInt;
+                         var aOffset:TRNLSizeInt;out aLine:TRNLRawByteString):boolean;
+       procedure HandleStatusLine(const aLine:TRNLRawByteString);
+       procedure HandleHeaderLine(const aLine:TRNLRawByteString);
+       procedure HeadersComplete;
+       procedure HandleChunkSize(const aLine:TRNLRawByteString);
+      public
+       constructor Create; reintroduce;
+       // aHeadRequest because whether a response has a body depends on what was asked
+       procedure Initialize(const aHeadRequest:boolean);
+       // Takes bytes until the message is complete and returns how many it took; what is left over
+       // belongs to the next response on the same connection
+       function Feed(const aData;const aDataSize:TRNLSizeInt;const aOnBody:TRNLHTTPBodyProcedure):TRNLSizeInt;
+       // The connection ended: the end of a body which runs until then, and an error anywhere else
+       procedure ConnectionClosed;
+       function Header(const aName:TRNLRawByteString):TRNLRawByteString;
+       function HeaderCount:TRNLSizeInt;
+       function HeaderName(const aIndex:TRNLSizeInt):TRNLRawByteString;
+       function HeaderValue(const aIndex:TRNLSizeInt):TRNLRawByteString;
+       property State:TRNLHTTPResponseParserState read fState;
+       property Failure:TRNLRawByteString read fFailure;
+       property StatusCode:TRNLInt32 read fStatusCode;
+       property Reason:TRNLRawByteString read fReason;
+       property MinorVersion:TRNLInt32 read fMinorVersion;
+       // -1 where the response did not say
+       property ContentLength:TRNLInt64 read fContentLength;
+       property Chunked:boolean read fChunked;
+       // Whether the connection may carry another request after this response
+       property Reusable:boolean read fReusable;
+       property BodyReceived:TRNLInt64 read fBodyReceived;
+       class procedure SelfTest; static;
+     end;
+
+     PRNLHTTPResult=^TRNLHTTPResult;
+     TRNLHTTPResult=
+      (
+       RNL_HTTP_RESULT_OK,
+       RNL_HTTP_RESULT_BAD_URL,
+       RNL_HTTP_RESULT_RESOLVE_FAILED,
+       RNL_HTTP_RESULT_CONNECT_FAILED,
+       // TLSFailure, TLSAlert and CertificateVerdict say which way
+       RNL_HTTP_RESULT_TLS_FAILED,
+       RNL_HTTP_RESULT_TIMEOUT,
+       RNL_HTTP_RESULT_CANCELLED,
+       RNL_HTTP_RESULT_CONNECTION_CLOSED,
+       RNL_HTTP_RESULT_MALFORMED_RESPONSE,
+       RNL_HTTP_RESULT_TOO_MANY_REDIRECTS,
+       // A redirect a body could not follow: a 307 or 308 for a request whose body cannot be read again
+       RNL_HTTP_RESULT_REDIRECT_NOT_FOLLOWED,
+       RNL_HTTP_RESULT_WRITE_FAILED,
+       // A resumed download whose server answered with a range other than the one asked for
+       RNL_HTTP_RESULT_RANGE_MISMATCH
+      );
+
+     // What came of a request. A status of 404 is a result of RNL_HTTP_RESULT_OK: the exchange worked,
+     // and what the server said is the caller's to judge.
+     PRNLHTTPResponse=^TRNLHTTPResponse;
+     TRNLHTTPResponse=record
+      public
+       Result_:TRNLHTTPResult;
+       StatusCode:TRNLInt32;
+       Reason:TRNLRawByteString;
+       // The response's header lines, name: value, one per line with CRLF
+       Headers:TRNLRawByteString;
+       // Where the last request went, after every redirect
+       FinalURL:TRNLRawByteString;
+       CountRedirects:TRNLSizeInt;
+       ContentLength:TRNLInt64;
+       // What went into the output stream, and its SHA-256 - for a resumed download over the whole
+       // file, what was there before included
+       BodySize:TRNLInt64;
+       BodySHA256:TRNLSHA256Hash;
+       // A human readable word on what went wrong, for a log
+       Failure:TRNLRawByteString;
+       TLSFailure:TRNLDTLS12ClientFailure;
+       TLSAlert:TRNLUInt8;
+       CertificateVerdict:TRNLX509Verdict;
+       function Header(const aName:TRNLRawByteString):TRNLRawByteString;
+     end;
+
+     // Called while a body arrives. aTotal is -1 where the length is not known. Setting aCancel ends
+     // the request with RNL_HTTP_RESULT_CANCELLED.
+     TRNLHTTPProgressProcedure=procedure(const aSender:TObject;const aReceived,aTotal:TRNLInt64;var aCancel:boolean) of object;
+
+     TRNLHTTPConnection=class;
+
+     // An HTTP/1.1 client over RNL's sockets and TRNLTLS13Client, blocking, for one thread at a time -
+     // a program which downloads in the background gives it a thread of its own.
+     //
+     // https with certificates checked against the system's roots unless told otherwise, http in the
+     // clear, IPv4 and IPv6, redirects across hosts (a download from Hugging Face is a redirect to a
+     // signed URL on another host), Range for resuming, one kept-alive connection per host, a timeout
+     // on every wait, a progress callback which can cancel, and SHA-256 over the body as it goes.
+     //
+     // Authorization is not sent on to another host after a redirect: a token for one service is not
+     // something to hand to wherever that service points.
+     TRNLHTTPClient=class
+      private
+       fInstance:TRNLInstance;
+       fNetwork:TRNLNetwork;
+       fOwnsNetwork:boolean;
+       fRandomGenerator:TRNLRandomGenerator;
+       fTrustStore:TRNLX509TrustStore;
+       fOwnsTrustStore:boolean;
+       fPins:array of TRNLDTLSVerification.TFingerprint;
+       fHostMap:array of record
+        Host:TRNLRawByteString;
+        Address:TRNLRawByteString;
+       end;
+       fTimeout:TRNLInt64;
+       fClock:TRNLInt64;
+       fMaximumRedirects:TRNLSizeInt;
+       fUserAgent:TRNLRawByteString;
+       fOnProgress:TRNLHTTPProgressProcedure;
+       fIdle:TRNLHTTPConnection;
+       fCountConnectionsOpened:TRNLSizeInt;
+       // While a body is being received
+       fOutput:TStream;
+       fWriteFailed:boolean;
+       fCancelled:boolean;
+       fBodySize:TRNLInt64;
+       fBodyTotal:TRNLInt64;
+       fBodyHash:TRNLSHA256Context;
+       fDiscardBody:boolean;
+       fBodyDecided:boolean;
+       fParser:TRNLHTTPResponseParser;
+       // A Download in progress: where the file already ended, and the hash over what was there
+       fDownloadMode:boolean;
+       fResumeOffset:TRNLInt64;
+       fPrimeHash:TRNLSHA256Context;
+       fRangeMismatch:boolean;
+       // What happens to a body is decided at its first byte, once the status and the headers are known
+       procedure DecideBody;
+       procedure OnBody(const aData;const aDataSize:TRNLSizeInt);
+       function Verification(const aHost:TRNLRawByteString):TRNLDTLSVerification;
+       function ResolveHost(const aHost:TRNLRawByteString;out aAddress:TRNLAddress;const aPort:TRNLUInt16):boolean;
+       function Exchange(const aMethod:TRNLRawByteString;const aURL:TRNLHTTPURL;
+                         const aHeaders:TRNLRawByteString;const aBody:TStream;
+                         const aParser:TRNLHTTPResponseParser;var aResponse:TRNLHTTPResponse):boolean;
+      public
+       // aNetwork nil means a real network of the client's own
+       constructor Create(const aNetwork:TRNLNetwork=nil); reintroduce;
+       destructor Destroy; override;
+       // Instead of the system's roots, these; the store stays the caller's
+       procedure UseTrustStore(const aTrustStore:TRNLX509TrustStore);
+       // Instead of a chain, a certificate recognised by its SHA-256, for a server of one's own
+       procedure AddPin(const aFingerprint:TRNLDTLSVerification.TFingerprint);
+       // A host name answered without DNS, the way curl's --resolve does it - SNI and the certificate
+       // check still use the name
+       procedure MapHost(const aHost,aAddress:TRNLRawByteString);
+       // aHeaders are extra request lines, each with CRLF. aBody may be nil; aOutput takes the body of
+       // the final response and may be nil to throw it away.
+       function Request(const aMethod,aURL:TRNLRawByteString;const aHeaders:TRNLRawByteString;
+                        const aBody,aOutput:TStream;out aResponse:TRNLHTTPResponse):boolean;
+       function Get(const aURL:TRNLRawByteString;const aOutput:TStream;out aResponse:TRNLHTTPResponse):boolean;
+       // A GET into a file. With aResume, an existing file is continued with Range from where it ends,
+       // and the SHA-256 in aResponse covers the whole file. A server which ignores the range gets the
+       // file written again from the start; one which answers with a different range is refused.
+       function Download(const aURL:TRNLRawByteString;const aFileName:string;out aResponse:TRNLHTTPResponse;
+                         const aResume:boolean=true;const aHeaders:TRNLRawByteString=''):boolean;
+       // Closes the kept-alive connection, if there is one
+       procedure CloseIdleConnection;
+       // Milliseconds, for every wait - connecting, every read, every write
+       property Timeout:TRNLInt64 read fTimeout write fTimeout;
+       // Seconds since the Unix epoch which certificates are checked against, zero for the system's
+       // clock. For a device whose clock is known to be wrong, and for showing that an expired
+       // certificate is refused without waiting for one to expire.
+       property Clock:TRNLInt64 read fClock write fClock;
+       property MaximumRedirects:TRNLSizeInt read fMaximumRedirects write fMaximumRedirects;
+       property UserAgent:TRNLRawByteString read fUserAgent write fUserAgent;
+       property OnProgress:TRNLHTTPProgressProcedure read fOnProgress write fOnProgress;
+       // How many connections were opened so far, which is how keep-alive is seen to work
+       property CountConnectionsOpened:TRNLSizeInt read fCountConnectionsOpened;
+     end;
+
+     // One connection, plain or under TLS. Internal to TRNLHTTPClient.
+     TRNLHTTPConnection=class
+      private
+       fNetwork:TRNLNetwork;
+       fInstance:TRNLInstance;
+       fSocket:TRNLSocket;
+       fFamily:TRNLAddressFamily;
+       fTLS:TRNLTLS13Client;
+       fSecure:boolean;
+       fHost:TRNLRawByteString;
+       fPort:TRNLUInt16;
+       fBuffer:array[0..65535] of TRNLUInt8;
+       function Flush(const aDeadline:TRNLUInt64):boolean;
+      public
+       constructor Create(const aNetwork:TRNLNetwork;const aInstance:TRNLInstance); reintroduce;
+       destructor Destroy; override;
+       function Open(const aAddress:TRNLAddress;const aTimeout:TRNLInt64):boolean;
+       function StartTLS(const aRandomGenerator:TRNLRandomGenerator;const aHost:TRNLRawByteString;
+                         const aVerification:TRNLDTLSVerification;const aTimeout:TRNLInt64):boolean;
+       function Write(const aData;const aDataSize:TRNLSizeInt;const aTimeout:TRNLInt64):boolean;
+       // More than zero for data, zero for a timeout, below zero for the end of the connection
+       function Read(out aData;const aMaximumDataSize:TRNLSizeInt;const aTimeout:TRNLInt64):TRNLSizeInt;
+       procedure Close;
+       property TLS:TRNLTLS13Client read fTLS;
+       property Secure:boolean read fSecure;
+       property Host:TRNLRawByteString read fHost;
+       property Port:TRNLUInt16 read fPort;
+     end;
 
 const RNL_ADDRESS_EMPTY:TRNLAddress=(Host:(Addr:(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0));ScopeID:0;Port:0);
       RNL_ADDRESS_NONE:TRNLAddress=(Host:(Addr:(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0));ScopeID:0;Port:0);
@@ -12358,6 +13339,26 @@ begin
  result.HashSize:=SizeOf(TRNLSHA512Hash);
 end;
 
+procedure RNLSHA384Initialize(var aContext);
+begin
+ PRNLSHA512Context(TRNLPointer(@aContext))^.Initialize384;
+end;
+
+procedure RNLSHA384Finalize(var aContext;out aHash);
+begin
+ PRNLSHA512Context(TRNLPointer(@aContext))^.Finalize384(aHash);
+end;
+
+class function TRNLSHA384.Descriptor:TRNLHashDescriptor;
+begin
+ result.Initialize:=RNLSHA384Initialize;
+ result.Update:=RNLSHA512Update;
+ result.Finalize:=RNLSHA384Finalize;
+ result.ContextSize:=SizeOf(TRNLSHA512Context);
+ result.BlockSize:=TRNLSHA512Context.BLOCK_SIZE;
+ result.HashSize:=SizeOf(TRNLSHA384Hash);
+end;
+
 class procedure TRNLSHA512.Process(out aHash;const aMessage;const aMessageSize:TRNLSizeUInt);
 var Context:TRNLSHA512Context;
 begin
@@ -14246,6 +15247,192 @@ const RNLX509SelfTestLeaf:array[0..929] of TRNLUInt8=
         $a7,$e2,$16,$96,$a6,$13
        );
 
+// The server certificate of RFC 8448 section 3: a 1024 bit RSA key, signed by itself with
+// sha256WithRSAEncryption. Shared, because three different self tests hold three different things
+// against it - the RSA arithmetic, the certificate reader, and the TLS 1.3 handshake it took part in.
+const RNLRFC8448ServerCertificate:array[0..431] of TRNLUInt8=
+       (
+        $30,$82,$01,$ac,$30,$82,$01,$15,$a0,$03,$02,$01,
+        $02,$02,$01,$02,$30,$0d,$06,$09,$2a,$86,$48,$86,
+        $f7,$0d,$01,$01,$0b,$05,$00,$30,$0e,$31,$0c,$30,
+        $0a,$06,$03,$55,$04,$03,$13,$03,$72,$73,$61,$30,
+        $1e,$17,$0d,$31,$36,$30,$37,$33,$30,$30,$31,$32,
+        $33,$35,$39,$5a,$17,$0d,$32,$36,$30,$37,$33,$30,
+        $30,$31,$32,$33,$35,$39,$5a,$30,$0e,$31,$0c,$30,
+        $0a,$06,$03,$55,$04,$03,$13,$03,$72,$73,$61,$30,
+        $81,$9f,$30,$0d,$06,$09,$2a,$86,$48,$86,$f7,$0d,
+        $01,$01,$01,$05,$00,$03,$81,$8d,$00,$30,$81,$89,
+        $02,$81,$81,$00,$b4,$bb,$49,$8f,$82,$79,$30,$3d,
+        $98,$08,$36,$39,$9b,$36,$c6,$98,$8c,$0c,$68,$de,
+        $55,$e1,$bd,$b8,$26,$d3,$90,$1a,$24,$61,$ea,$fd,
+        $2d,$e4,$9a,$91,$d0,$15,$ab,$bc,$9a,$95,$13,$7a,
+        $ce,$6c,$1a,$f1,$9e,$aa,$6a,$f9,$8c,$7c,$ed,$43,
+        $12,$09,$98,$e1,$87,$a8,$0e,$e0,$cc,$b0,$52,$4b,
+        $1b,$01,$8c,$3e,$0b,$63,$26,$4d,$44,$9a,$6d,$38,
+        $e2,$2a,$5f,$da,$43,$08,$46,$74,$80,$30,$53,$0e,
+        $f0,$46,$1c,$8c,$a9,$d9,$ef,$bf,$ae,$8e,$a6,$d1,
+        $d0,$3e,$2b,$d1,$93,$ef,$f0,$ab,$9a,$80,$02,$c4,
+        $74,$28,$a6,$d3,$5a,$8d,$88,$d7,$9f,$7f,$1e,$3f,
+        $02,$03,$01,$00,$01,$a3,$1a,$30,$18,$30,$09,$06,
+        $03,$55,$1d,$13,$04,$02,$30,$00,$30,$0b,$06,$03,
+        $55,$1d,$0f,$04,$04,$03,$02,$05,$a0,$30,$0d,$06,
+        $09,$2a,$86,$48,$86,$f7,$0d,$01,$01,$0b,$05,$00,
+        $03,$81,$81,$00,$85,$aa,$d2,$a0,$e5,$b9,$27,$6b,
+        $90,$8c,$65,$f7,$3a,$72,$67,$17,$06,$18,$a5,$4c,
+        $5f,$8a,$7b,$33,$7d,$2d,$f7,$a5,$94,$36,$54,$17,
+        $f2,$ea,$e8,$f8,$a5,$8c,$8f,$81,$72,$f9,$31,$9c,
+        $f3,$6b,$7f,$d6,$c5,$5b,$80,$f2,$1a,$03,$01,$51,
+        $56,$72,$60,$96,$fd,$33,$5e,$5e,$67,$f2,$db,$f1,
+        $02,$70,$2e,$60,$8c,$ca,$e6,$be,$c1,$fc,$63,$a4,
+        $2a,$99,$be,$5c,$3e,$b7,$10,$7c,$3c,$54,$e9,$b9,
+        $eb,$2b,$d5,$20,$3b,$1c,$3b,$84,$e0,$a8,$b2,$f7,
+        $59,$40,$9b,$a3,$ea,$c9,$d9,$1d,$40,$2d,$cc,$0c,
+        $c8,$f8,$96,$12,$29,$ac,$91,$87,$b4,$2b,$4d,$e1
+       );
+
+// Both anchors are RFC 8448 section 3, which is the one published TLS 1.3 trace there is: the
+// server's CertificateVerify, RSASSA-PSS over the transcript, and the server's certificate, which
+// signs itself with RSASSA-PKCS1-v1_5. Before they went in here both were checked with OpenSSL, the
+// transcript hash computed from the four messages the RFC prints.
+class procedure TRNLRSA.SelfTest;
+const Modulus:array[0..127] of TRNLUInt8=
+       (
+        $b4,$bb,$49,$8f,$82,$79,$30,$3d,$98,$08,$36,$39,
+        $9b,$36,$c6,$98,$8c,$0c,$68,$de,$55,$e1,$bd,$b8,
+        $26,$d3,$90,$1a,$24,$61,$ea,$fd,$2d,$e4,$9a,$91,
+        $d0,$15,$ab,$bc,$9a,$95,$13,$7a,$ce,$6c,$1a,$f1,
+        $9e,$aa,$6a,$f9,$8c,$7c,$ed,$43,$12,$09,$98,$e1,
+        $87,$a8,$0e,$e0,$cc,$b0,$52,$4b,$1b,$01,$8c,$3e,
+        $0b,$63,$26,$4d,$44,$9a,$6d,$38,$e2,$2a,$5f,$da,
+        $43,$08,$46,$74,$80,$30,$53,$0e,$f0,$46,$1c,$8c,
+        $a9,$d9,$ef,$bf,$ae,$8e,$a6,$d1,$d0,$3e,$2b,$d1,
+        $93,$ef,$f0,$ab,$9a,$80,$02,$c4,$74,$28,$a6,$d3,
+        $5a,$8d,$88,$d7,$9f,$7f,$1e,$3f
+       );
+      CertificateVerifySignature:array[0..127] of TRNLUInt8=
+       (
+        $5a,$74,$7c,$5d,$88,$fa,$9b,$d2,$e5,$5a,$b0,$85,
+        $a6,$10,$15,$b7,$21,$1f,$82,$4c,$d4,$84,$14,$5a,
+        $b3,$ff,$52,$f1,$fd,$a8,$47,$7b,$0b,$7a,$bc,$90,
+        $db,$78,$e2,$d3,$3a,$5c,$14,$1a,$07,$86,$53,$fa,
+        $6b,$ef,$78,$0c,$5e,$a2,$48,$ee,$aa,$a7,$85,$c4,
+        $f3,$94,$ca,$b6,$d3,$0b,$be,$8d,$48,$59,$ee,$51,
+        $1f,$60,$29,$57,$b1,$54,$11,$ac,$02,$76,$71,$45,
+        $9e,$46,$44,$5c,$9e,$a5,$8c,$18,$1e,$81,$8e,$95,
+        $b8,$c3,$fb,$0b,$f3,$27,$84,$09,$d3,$be,$15,$2a,
+        $3d,$a5,$04,$3e,$06,$3d,$da,$65,$cd,$f5,$ae,$a2,
+        $0d,$53,$df,$ac,$d4,$2f,$74,$f3
+       );
+      // SHA-256 of ClientHello, ServerHello, EncryptedExtensions and Certificate as RFC 8448 prints
+      // them, which is the transcript the CertificateVerify signs
+      TranscriptHash:array[0..31] of TRNLUInt8=
+       (
+        $76,$4d,$66,$32,$b3,$c3,$5c,$3f,$32,$05,$e3,$49,
+        $9a,$c3,$ed,$ba,$ab,$b8,$82,$95,$fb,$a7,$51,$46,
+        $1d,$36,$78,$e2,$e5,$ea,$06,$87
+       );
+      Exponent:array[0..2] of TRNLUInt8=($01,$00,$01);
+      // Where the certificate keeps the two things its signature is about: the TBSCertificate right
+      // after the outer header, and the 128 bytes of signature at the very end
+      TBSOffset=4;
+      TBSSize=4+277;
+      SignatureSize=128;
+var Key:TRNLRSAPublicKey;
+    Content:array[0..TRNLDTLS13CertificateVerify.MaximumSignedContentSize-1] of TRNLUInt8;
+    ContentSize:TRNLSizeInt;
+    Digest,TBSDigest:TRNLSHA256Hash;
+    Damaged,AtTheModulus:array[0..SignatureSize-1] of TRNLUInt8;
+    SignatureOffset:TRNLSizeInt;
+    OddButShort:array[0..127] of TRNLUInt8;
+begin
+
+ Key.Initialize(Modulus,SizeOf(Modulus),Exponent,SizeOf(Exponent));
+ TRNLDTLS13CertificateVerify.BuildSignedContent(Content,ContentSize,SizeOf(Content),
+                                                TRNLDTLS13CertificateVerify.ServerContext,
+                                                TranscriptHash,SizeOf(TranscriptHash));
+ TRNLSHA256.Process(Digest,Content,ContentSize);
+
+ RNLSelfTestBegin('[RSA] RFC 8448 section 3, the CertificateVerify, RSASSA-PSS with SHA-256 and a 1024 bit key ... ');
+ if (Key.ModulusBits=1024) and
+    VerifyPSS(Key,RNL_RSA_HASH_SHA256,Digest,SizeOf(Digest),SizeOf(Digest),
+              CertificateVerifySignature,SizeOf(CertificateVerifySignature)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[RSA] and the same signature is neither PKCS#1 v1.5 nor PSS with an empty salt ... ');
+ if (not VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA256,Digest,SizeOf(Digest),
+                        CertificateVerifySignature,SizeOf(CertificateVerifySignature))) and
+    (not VerifyPSS(Key,RNL_RSA_HASH_SHA256,Digest,SizeOf(Digest),0,
+                   CertificateVerifySignature,SizeOf(CertificateVerifySignature))) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[RSA] one bit turned over anywhere in the signature is refused ... ');
+ Move(CertificateVerifySignature,Damaged,SizeOf(Damaged));
+ Damaged[SizeOf(Damaged)-1]:=Damaged[SizeOf(Damaged)-1] xor 1;
+ if not VerifyPSS(Key,RNL_RSA_HASH_SHA256,Digest,SizeOf(Digest),SizeOf(Digest),
+                  Damaged,SizeOf(Damaged)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ SignatureOffset:=SizeOf(RNLRFC8448ServerCertificate)-SignatureSize;
+ TRNLSHA256.Process(TBSDigest,RNLRFC8448ServerCertificate[TBSOffset],TBSSize);
+
+ RNLSelfTestBegin('[RSA] RFC 8448 section 3, the certificate signed by its own key, RSASSA-PKCS1-v1_5 with SHA-256 ... ');
+ if VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA256,TBSDigest,SizeOf(TBSDigest),
+                   RNLRFC8448ServerCertificate[SignatureOffset],SignatureSize) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[RSA] and that signature is no PSS signature, nor one over SHA-384 ... ');
+ if (not VerifyPSS(Key,RNL_RSA_HASH_SHA256,TBSDigest,SizeOf(TBSDigest),SizeOf(TBSDigest),
+                   RNLRFC8448ServerCertificate[SignatureOffset],SignatureSize)) and
+    (not VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA384,TBSDigest,SizeOf(TBSDigest),
+                        RNLRFC8448ServerCertificate[SignatureOffset],SignatureSize)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // RFC 8017 section 5.2.2 step 1. A signature equal to the modulus opens to zero and is no
+ // signature at all, and one byte short is a length the scheme does not have.
+ RNLSelfTestBegin('[RSA] a signature equal to the modulus is refused, and so is one a byte short ... ');
+ Move(Modulus,AtTheModulus,SizeOf(AtTheModulus));
+ if (not Key.PublicOperation(Damaged,AtTheModulus,SizeOf(AtTheModulus))) and
+    (not Key.PublicOperation(Damaged,CertificateVerifySignature,SizeOf(CertificateVerifySignature)-1)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[RSA] an even modulus, a short one and an exponent of 1 or of 2^32+1 are refused ... ');
+ FillChar(OddButShort,SizeOf(OddButShort),#$ff);
+ OddButShort[0]:=$7f;
+ // The real modulus with its lowest bit cleared: the right size, only no longer odd
+ Move(Modulus,AtTheModulus,SizeOf(AtTheModulus));
+ AtTheModulus[SizeOf(AtTheModulus)-1]:=AtTheModulus[SizeOf(AtTheModulus)-1] and $fe;
+ if (not Key.Initialize(AtTheModulus,SizeOf(AtTheModulus),Exponent,SizeOf(Exponent))) and
+    (not Key.Initialize(Modulus,SizeOf(Modulus)-1,Exponent,SizeOf(Exponent))) and
+    (not Key.Initialize(OddButShort,SizeOf(OddButShort),Exponent,SizeOf(Exponent))) and
+    (not Key.Initialize(Modulus,SizeOf(Modulus),Exponent[2],1)) and
+    (not Key.Initialize(Modulus,SizeOf(Modulus),Modulus[123],5)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ Key.Clear;
+
+end;
+
 class procedure TRNLASN1Reader.SelfTest;
 const // SEQUENCE { INTEGER 1 }
       Good:array[0..4] of TRNLUInt8=($30,$03,$02,$01,$01);
@@ -14551,6 +15738,72 @@ end;
 // Let's Encrypt YE2, so this one check exercises the digest of one size against the curve of
 // another - which is exactly the pair that would be confused if the algorithm were taken to decide
 // both.
+// The PEM reader on a text of the kind a system bundle is: comments around the blocks, a block which is
+// not a certificate, a certificate twice, the OpenSSL TRUSTED form with settings behind the
+// certificate, and a block whose base64 is broken. The certificates are the RFC 8448 one and the real
+// leaf of TRNLX509.SelfTest, encoded here with TRNLBase64, whose own vectors are RFC 4648's.
+class procedure TRNLX509TrustStore.SelfTest;
+var Store:TRNLX509TrustStore;
+    Text,Encoded,Trusted:TRNLRawByteString;
+    TrustedBytes:TRNLUInt8DynamicArray;
+    Added:TRNLSizeInt;
+ function Wrap(const aBase64:TRNLRawByteString):TRNLRawByteString;
+ var Index:TRNLSizeInt;
+ begin
+  // Sixty four characters to the line, as RFC 7468 writes it
+  result:='';
+  Index:=1;
+  while Index<=length(aBase64) do begin
+   result:=result+Copy(aBase64,Index,64)+#10;
+   inc(Index,64);
+  end;
+ end;
+begin
+ Store:=TRNLX509TrustStore.Create;
+ try
+
+  Encoded:=Wrap(TRNLBase64.Encode(RNLRFC8448ServerCertificate,SizeOf(RNLRFC8448ServerCertificate)));
+  // The leaf with two bytes of OpenSSL's trust settings behind it, an empty SEQUENCE
+  TrustedBytes:=nil;
+  SetLength(TrustedBytes,SizeOf(RNLX509SelfTestLeaf)+2);
+  Move(RNLX509SelfTestLeaf,TrustedBytes[0],SizeOf(RNLX509SelfTestLeaf));
+  TrustedBytes[SizeOf(RNLX509SelfTestLeaf)]:=$30;
+  TrustedBytes[SizeOf(RNLX509SelfTestLeaf)+1]:=$00;
+  Trusted:=Wrap(TRNLBase64.Encode(TrustedBytes[0],length(TrustedBytes)));
+  Text:='# A bundle the way distributions write them'#10+
+        'subject=CN=rsa'#10+
+        '-----BEGIN CERTIFICATE-----'#10+Encoded+'-----END CERTIFICATE-----'#10+
+        '-----BEGIN PRIVATE KEY-----'#10+'TUlJRQ=='#10+'-----END PRIVATE KEY-----'#10+
+        '-----BEGIN CERTIFICATE-----'#13#10+Encoded+'-----END CERTIFICATE-----'#13#10+
+        '-----BEGIN TRUSTED CERTIFICATE-----'#10+Trusted+'-----END TRUSTED CERTIFICATE-----'#10+
+        '-----BEGIN CERTIFICATE-----'#10+'not base64 at all!'#10+'-----END CERTIFICATE-----'#10;
+
+  RNLSelfTestBegin('[X.509 store] a PEM bundle gives its two certificates, byte for byte, and nothing else ... ');
+  Added:=Store.AddPEM(Text);
+  if (Added=2) and (Store.Count=2) and
+     (Store[0].Size=SizeOf(RNLRFC8448ServerCertificate)) and
+     TRNLMemory.SecureIsEqual(Store[0].Data^[0],RNLRFC8448ServerCertificate,SizeOf(RNLRFC8448ServerCertificate)) and
+     (Store[1].Size=SizeOf(RNLX509SelfTestLeaf)) and
+     TRNLMemory.SecureIsEqual(Store[1].Data^[0],RNLX509SelfTestLeaf,SizeOf(RNLX509SelfTestLeaf)) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[X.509 store] the same bytes again are not added, and neither is a certificate cut short ... ');
+  if (not Store.Add(RNLRFC8448ServerCertificate,SizeOf(RNLRFC8448ServerCertificate))) and
+     (not Store.Add(RNLX509SelfTestLeaf,SizeOf(RNLX509SelfTestLeaf)-1)) and
+     (Store.Count=2) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+ finally
+  FreeAndNil(Store);
+ end;
+end;
+
 class procedure TRNLX509.SelfTest;
 const IssuerCertificate:array[0..655] of TRNLUInt8=
        (
@@ -14623,6 +15876,8 @@ var Leaf,Issuer,Damaged:TRNLX509Certificate;
     DamagedBytes:array[0..929] of TRNLUInt8;
     Wildcard:TRNLX509Certificate;
     AllRight:boolean;
+    RSACertificate:TRNLX509Certificate;
+    RSAKey:TRNLRSAPublicKey;
 
  procedure Expect(const aHostName:TRNLRawByteString;const aWanted:boolean;
                   const aCertificate:TRNLX509Certificate);
@@ -14710,6 +15965,34 @@ begin
  end else begin
   RNLSelfTestFailure;
  end;
+
+ // The certificate of RFC 8448: an RSA key, and a signature by it with sha256WithRSAEncryption. The
+ // reader has to find both where RSAPublicKey and the BIT STRING keep them, and the key it finds has
+ // to be the one TRNLRSA.SelfTest verified the RFC's CertificateVerify with.
+ RNLSelfTestBegin('[X.509] the RFC 8448 certificate reads as a 1024 bit RSA key signed with sha256WithRSAEncryption ... ');
+ if RSACertificate.Parse(RNLRFC8448ServerCertificate,SizeOf(RNLRFC8448ServerCertificate)) and
+    RSACertificate.HasRSAPublicKey and
+    (RSACertificate.PublicKeyCurve=RNL_X509_PUBLIC_KEY_CURVE_UNSUPPORTED) and
+    (RSACertificate.SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256) and
+    (RSACertificate.RSASignatureSize=128) and
+    RSAKey.Initialize(RSACertificate.RSAModulus^[0],RSACertificate.RSAModulusSize,
+                      RSACertificate.RSAExponent^[0],RSACertificate.RSAExponentSize) and
+    (RSAKey.ModulusBits=1024) and (RSAKey.Exponent=65537) and
+    IsIssuedBy(RSACertificate,RSACertificate) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // The same signature passes TRNLRSA.VerifyPKCS1v15 in TRNLRSA.SelfTest. Here it has to be turned
+ // down, and only for the size of the key: a chain may not rest on 1024 bits.
+ RNLSelfTestBegin('[X.509] and its signature is refused in a chain, because 1024 bits is below the minimum ... ');
+ if not VerifySignature(RSACertificate,RSACertificate) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+ RSAKey.Clear;
 
 end;
 
@@ -15874,6 +17157,460 @@ begin
 
 end;
 
+// The S-box is checked on its own, over every input, against a table this test computes from the
+// definition - the inverse in GF(2^8) followed by the affine map of FIPS 197 section 5.1.1. One
+// wrong gate in the circuit changes a handful of outputs, and a block vector only meets the inputs
+// its own state happens to produce.
+class procedure TRNLAES.SelfTest;
+const PlainText:array[0..15] of TRNLUInt8=
+       (
+        $00,$11,$22,$33,$44,$55,$66,$77,$88,$99,$aa,$bb,
+        $cc,$dd,$ee,$ff
+       );
+      Expected128:array[0..15] of TRNLUInt8=
+       (
+        $69,$c4,$e0,$d8,$6a,$7b,$04,$30,$d8,$cd,$b7,$80,
+        $70,$b4,$c5,$5a
+       );
+      Expected192:array[0..15] of TRNLUInt8=
+       (
+        $dd,$a9,$7c,$a4,$86,$4c,$df,$e0,$6e,$af,$70,$a0,
+        $ec,$0d,$71,$91
+       );
+      Expected256:array[0..15] of TRNLUInt8=
+       (
+        $8e,$a2,$b7,$ca,$51,$67,$45,$bf,$ea,$fc,$49,$90,
+        $4b,$49,$60,$89
+       );
+      ScheduleKey128:array[0..15] of TRNLUInt8=
+       (
+        $2b,$7e,$15,$16,$28,$ae,$d2,$a6,$ab,$f7,$15,$88,
+        $09,$cf,$4f,$3c
+       );
+      LastRoundKey128:array[0..15] of TRNLUInt8=
+       (
+        $d0,$14,$f9,$a8,$c9,$ee,$25,$89,$e1,$3f,$0c,$c8,
+        $b6,$63,$0c,$a6
+       );
+      ScheduleKey256:array[0..31] of TRNLUInt8=
+       (
+        $60,$3d,$eb,$10,$15,$ca,$71,$be,$2b,$73,$ae,$f0,
+        $85,$7d,$77,$81,$1f,$35,$2c,$07,$3b,$61,$08,$d7,
+        $2d,$98,$10,$a3,$09,$14,$df,$f4
+       );
+      LastRoundKey256:array[0..15] of TRNLUInt8=
+       (
+        $fe,$48,$90,$d1,$e6,$18,$8d,$0b,$04,$6d,$f3,$44,
+        $70,$6c,$63,$1e
+       );
+
+ function Multiply(aLeft,aRight:TRNLUInt8):TRNLUInt8;
+ var Bit:TRNLSizeInt;
+ begin
+  result:=0;
+  for Bit:=0 to 7 do begin
+   if (aRight and 1)<>0 then begin
+    result:=result xor aLeft;
+   end;
+   aRight:=aRight shr 1;
+   if (aLeft and $80)<>0 then begin
+    aLeft:=TRNLUInt8((aLeft shl 1) xor $1b);
+   end else begin
+    aLeft:=TRNLUInt8(aLeft shl 1);
+   end;
+  end;
+ end;
+
+ function RotateLeft(const aValue:TRNLUInt8;const aShift:TRNLInt32):TRNLUInt8;
+ begin
+  result:=TRNLUInt8((aValue shl aShift) or (aValue shr (8-aShift)));
+ end;
+
+var Key:array[0..31] of TRNLUInt8;
+    Output:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+    Table:array[0..255] of TRNLUInt8;
+    AES:TRNLAES;
+    State:TRNLAESBitslicedState;
+    Index,Base,Bit,Power,Pass:TRNLSizeInt;
+    Inverse,Value:TRNLUInt8;
+    Matches,WasInUse:boolean;
+    Path:TRNLRawByteString;
+begin
+
+ RNLSelfTestBegin('[AES] the bitsliced S-box against inversion in GF(2^8) and the affine map, all 256 inputs ... ');
+ for Index:=0 to 255 do begin
+  // x^254 is the inverse of x, and of zero it is zero, which is what the S-box wants there
+  Inverse:=1;
+  for Power:=1 to 254 do begin
+   Inverse:=Multiply(Inverse,Index);
+  end;
+  if Index=0 then begin
+   Inverse:=0;
+  end;
+  Table[Index]:=Inverse xor RotateLeft(Inverse,1) xor RotateLeft(Inverse,2) xor
+                RotateLeft(Inverse,3) xor RotateLeft(Inverse,4) xor $63;
+ end;
+ Matches:=true;
+ Base:=0;
+ while Base<256 do begin
+  // Sixty four inputs at once, bit i of input j going to bit j of word i, which is the layout the
+  // circuit works on - set up directly, so that nothing but the circuit is under test here
+  FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
+  for Index:=0 to 63 do begin
+   for Bit:=0 to 7 do begin
+    if (((Base+Index) shr Bit) and 1)<>0 then begin
+     State[Bit]:=State[Bit] or (TRNLUInt64(1) shl Index);
+    end;
+   end;
+  end;
+  Substitute(State);
+  for Index:=0 to 63 do begin
+   Value:=0;
+   for Bit:=0 to 7 do begin
+    Value:=Value or TRNLUInt8(((State[Bit] shr Index) and 1) shl Bit);
+   end;
+   if Value<>Table[Base+Index] then begin
+    Matches:=false;
+   end;
+  end;
+  inc(Base,64);
+ end;
+ if Matches then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ for Index:=0 to 31 do begin
+  Key[Index]:=Index;
+ end;
+
+ // Twice: once on the bitsliced path, forced, and once on whichever path is the default. Where there
+ // is no hardware path the second pass repeats the first, which keeps the number of checks the same
+ // on every machine.
+ WasInUse:=HardwareInUse;
+ try
+  for Pass:=0 to 1 do begin
+
+   UseHardware(Pass<>0);
+   if HardwareInUse then begin
+    Path:='hardware';
+   end else begin
+    Path:='bitsliced';
+   end;
+
+   RNLSelfTestBegin('[AES '+Path+'] FIPS 197 appendix C.1, AES-128 ... ');
+   if AES.Initialize(Key,16) and (AES.Rounds=10) then begin
+    AES.EncryptBlock(Output,PlainText);
+    if TRNLMemory.SecureIsEqual(Output,Expected128,SizeOf(Expected128)) then begin
+     RNLSelfTestSucceeded;
+    end else begin
+     RNLSelfTestFailure;
+    end;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   RNLSelfTestBegin('[AES '+Path+'] FIPS 197 appendix C.2, AES-192 ... ');
+   if AES.Initialize(Key,24) and (AES.Rounds=12) then begin
+    AES.EncryptBlock(Output,PlainText);
+    if TRNLMemory.SecureIsEqual(Output,Expected192,SizeOf(Expected192)) then begin
+     RNLSelfTestSucceeded;
+    end else begin
+     RNLSelfTestFailure;
+    end;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   RNLSelfTestBegin('[AES '+Path+'] FIPS 197 appendix C.3, AES-256 ... ');
+   if AES.Initialize(Key,32) and (AES.Rounds=14) then begin
+    AES.EncryptBlock(Output,PlainText);
+    if TRNLMemory.SecureIsEqual(Output,Expected256,SizeOf(Expected256)) then begin
+     RNLSelfTestSucceeded;
+    end else begin
+     RNLSelfTestFailure;
+    end;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+  end;
+ finally
+  UseHardware(WasInUse);
+ end;
+
+ // The byte order round keys are only read by the hardware paths, so on a machine without them no
+ // block vector would ever notice they were wrong. The last one of each schedule is the one which
+ // depends on every step before it.
+ RNLSelfTestBegin('[AES] FIPS 197 appendix A.1, the last AES-128 round key in byte order ... ');
+ if AES.Initialize(ScheduleKey128,SizeOf(ScheduleKey128)) and
+    TRNLMemory.SecureIsEqual(AES.fRoundKeys[10*BlockSize],LastRoundKey128,SizeOf(LastRoundKey128)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[AES] FIPS 197 appendix A.3, the last AES-256 round key in byte order ... ');
+ if AES.Initialize(ScheduleKey256,SizeOf(ScheduleKey256)) and
+    TRNLMemory.SecureIsEqual(AES.fRoundKeys[14*BlockSize],LastRoundKey256,SizeOf(LastRoundKey256)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[AES] a key of any other length is refused ... ');
+ if (not AES.Initialize(Key,0)) and
+    (not AES.Initialize(Key,15)) and
+    (not AES.Initialize(Key,17)) and
+    (not AES.Initialize(Key,20)) and
+    (not AES.Initialize(Key,31)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ AES.Clear;
+
+end;
+
+// The test cases of McGrew and Viega's GCM specification, which NIST took over: 1 to 4 for AES-128
+// and 13 to 16 for AES-256. Between them they cover an empty message, a single block of zeros, four
+// whole blocks, and sixty bytes with twenty of associated data, so that both paddings are short.
+class procedure TRNLAESGCM.SelfTest;
+const Key3:array[0..15] of TRNLUInt8=
+       (
+        $fe,$ff,$e9,$92,$86,$65,$73,$1c,$6d,$6a,$8f,$94,
+        $67,$30,$83,$08
+       );
+      Nonce3:array[0..11] of TRNLUInt8=
+       (
+        $ca,$fe,$ba,$be,$fa,$ce,$db,$ad,$de,$ca,$f8,$88
+       );
+      PlainText3:array[0..63] of TRNLUInt8=
+       (
+        $d9,$31,$32,$25,$f8,$84,$06,$e5,$a5,$59,$09,$c5,
+        $af,$f5,$26,$9a,$86,$a7,$a9,$53,$15,$34,$f7,$da,
+        $2e,$4c,$30,$3d,$8a,$31,$8a,$72,$1c,$3c,$0c,$95,
+        $95,$68,$09,$53,$2f,$cf,$0e,$24,$49,$a6,$b5,$25,
+        $b1,$6a,$ed,$f5,$aa,$0d,$e6,$57,$ba,$63,$7b,$39,
+        $1a,$af,$d2,$55
+       );
+      AssociatedData4:array[0..19] of TRNLUInt8=
+       (
+        $fe,$ed,$fa,$ce,$de,$ad,$be,$ef,$fe,$ed,$fa,$ce,
+        $de,$ad,$be,$ef,$ab,$ad,$da,$d2
+       );
+      CipherText3:array[0..63] of TRNLUInt8=
+       (
+        $42,$83,$1e,$c2,$21,$77,$74,$24,$4b,$72,$21,$b7,
+        $84,$d0,$d4,$9c,$e3,$aa,$21,$2f,$2c,$02,$a4,$e0,
+        $35,$c1,$7e,$23,$29,$ac,$a1,$2e,$21,$d5,$14,$b2,
+        $54,$66,$93,$1c,$7d,$8f,$6a,$5a,$ac,$84,$aa,$05,
+        $1b,$a3,$0b,$39,$6a,$0a,$ac,$97,$3d,$58,$e0,$91,
+        $47,$3f,$59,$85
+       );
+      CipherText15:array[0..63] of TRNLUInt8=
+       (
+        $52,$2d,$c1,$f0,$99,$56,$7d,$07,$f4,$7f,$37,$a3,
+        $2a,$84,$42,$7d,$64,$3a,$8c,$dc,$bf,$e5,$c0,$c9,
+        $75,$98,$a2,$bd,$25,$55,$d1,$aa,$8c,$b0,$8e,$48,
+        $59,$0d,$bb,$3d,$a7,$b0,$8b,$10,$56,$82,$88,$38,
+        $c5,$f6,$1e,$63,$93,$ba,$7a,$0a,$bc,$c9,$f6,$62,
+        $89,$80,$15,$ad
+       );
+      CipherText2:array[0..15] of TRNLUInt8=
+       (
+        $03,$88,$da,$ce,$60,$b6,$a3,$92,$f3,$28,$c2,$b9,
+        $71,$b2,$fe,$78
+       );
+      CipherText14:array[0..15] of TRNLUInt8=
+       (
+        $ce,$a7,$40,$3d,$4d,$60,$6b,$6e,$07,$4e,$c5,$d3,
+        $ba,$f3,$9d,$18
+       );
+      Tag1:array[0..15] of TRNLUInt8=
+       (
+        $58,$e2,$fc,$ce,$fa,$7e,$30,$61,$36,$7f,$1d,$57,
+        $a4,$e7,$45,$5a
+       );
+      Tag2:array[0..15] of TRNLUInt8=
+       (
+        $ab,$6e,$47,$d4,$2c,$ec,$13,$bd,$f5,$3a,$67,$b2,
+        $12,$57,$bd,$df
+       );
+      Tag3:array[0..15] of TRNLUInt8=
+       (
+        $4d,$5c,$2a,$f3,$27,$cd,$64,$a6,$2c,$f3,$5a,$bd,
+        $2b,$a6,$fa,$b4
+       );
+      Tag4:array[0..15] of TRNLUInt8=
+       (
+        $5b,$c9,$4f,$bc,$32,$21,$a5,$db,$94,$fa,$e9,$5a,
+        $e7,$12,$1a,$47
+       );
+      Tag13:array[0..15] of TRNLUInt8=
+       (
+        $53,$0f,$8a,$fb,$c7,$45,$36,$b9,$a9,$63,$b4,$f1,
+        $c4,$cb,$73,$8b
+       );
+      Tag14:array[0..15] of TRNLUInt8=
+       (
+        $d0,$d1,$c8,$a7,$99,$99,$6b,$f0,$26,$5b,$98,$b5,
+        $d4,$8a,$b9,$19
+       );
+      Tag15:array[0..15] of TRNLUInt8=
+       (
+        $b0,$94,$da,$c5,$d9,$34,$71,$bd,$ec,$1a,$50,$22,
+        $70,$e3,$cc,$6c
+       );
+      Tag16:array[0..15] of TRNLUInt8=
+       (
+        $76,$fc,$6e,$ce,$0f,$4e,$17,$68,$cd,$df,$88,$53,
+        $bb,$2d,$55,$1b
+       );
+var Zeros:array[0..63] of TRNLUInt8;
+    DoubledKey3:array[0..31] of TRNLUInt8;
+    GCM:TRNLAESGCM;
+    CipherText,Recovered:array[0..63] of TRNLUInt8;
+    Tag,DamagedTag:array[0..TagSize-1] of TRNLUInt8;
+    DamagedAssociatedData:array[0..19] of TRNLUInt8;
+    Untouched,WasInUse:boolean;
+    Index,Pass:TRNLSizeInt;
+    Path:TRNLRawByteString;
+
+ procedure RunCase(const aName:TRNLRawByteString;
+                   const aKey;const aKeySize:TRNLSizeInt;
+                   const aNonce;
+                   const aAssociatedData;const aAssociatedDataSize:TRNLSizeInt;
+                   const aPlainText;const aPlainTextSize:TRNLSizeInt;
+                   const aExpectedCipherText;const aExpectedTag);
+ var Encrypted:boolean;
+ begin
+  FillChar(CipherText,SizeOf(CipherText),#0);
+  FillChar(Tag,SizeOf(Tag),#0);
+  Encrypted:=GCM.Initialize(aKey,aKeySize) and
+             GCM.Encrypt(CipherText,Tag,aNonce,
+                         aAssociatedData,aAssociatedDataSize,
+                         aPlainText,aPlainTextSize);
+  // The ciphertext and the tag are two checks rather than one: the counter mode and GHASH can be
+  // wrong independently, and which of the two it was is the first thing anybody would want to know
+  if aPlainTextSize>0 then begin
+   RNLSelfTestBegin('[AES-GCM '+Path+'] '+aName+', ciphertext ... ');
+   if Encrypted and TRNLMemory.SecureIsEqual(CipherText,aExpectedCipherText,aPlainTextSize) then begin
+    RNLSelfTestSucceeded;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+  end;
+  RNLSelfTestBegin('[AES-GCM '+Path+'] '+aName+', tag ... ');
+  if Encrypted and TRNLMemory.SecureIsEqual(Tag,aExpectedTag,TagSize) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+ end;
+
+begin
+
+ FillChar(Zeros,SizeOf(Zeros),#0);
+ Move(Key3,DoubledKey3[0],SizeOf(Key3));
+ Move(Key3,DoubledKey3[SizeOf(Key3)],SizeOf(Key3));
+
+ // Both paths, as in TRNLAES.SelfTest: the bitsliced one forced, then the default
+ WasInUse:=TRNLAES.HardwareInUse;
+ try
+  for Pass:=0 to 1 do begin
+
+   TRNLAES.UseHardware(Pass<>0);
+   if TRNLAES.HardwareInUse then begin
+    Path:='hardware';
+   end else begin
+    Path:='bitsliced';
+   end;
+
+   RunCase('test case 1',Zeros,16,Zeros,Zeros,0,Zeros,0,Zeros,Tag1);
+   RunCase('test case 2',Zeros,16,Zeros,Zeros,0,Zeros,16,CipherText2,Tag2);
+   RunCase('test case 3',Key3,16,Nonce3,Zeros,0,PlainText3,64,CipherText3,Tag3);
+   RunCase('test case 4',Key3,16,Nonce3,AssociatedData4,20,PlainText3,60,CipherText3,Tag4);
+   RunCase('test case 13',Zeros,32,Zeros,Zeros,0,Zeros,0,Zeros,Tag13);
+   RunCase('test case 14',Zeros,32,Zeros,Zeros,0,Zeros,16,CipherText14,Tag14);
+   RunCase('test case 15',DoubledKey3,32,Nonce3,Zeros,0,PlainText3,64,CipherText15,Tag15);
+   RunCase('test case 16',DoubledKey3,32,Nonce3,AssociatedData4,20,PlainText3,60,CipherText15,Tag16);
+
+   // Everything below runs on test case 4, whose associated data and plaintext are both short of a
+   // whole block
+   GCM.Initialize(Key3,SizeOf(Key3));
+
+   RNLSelfTestBegin('[AES-GCM '+Path+'] and the plaintext comes back out ... ');
+   if GCM.Encrypt(CipherText,Tag,Nonce3,AssociatedData4,SizeOf(AssociatedData4),PlainText3,60) and
+      GCM.Decrypt(Recovered,Nonce3,Tag,AssociatedData4,SizeOf(AssociatedData4),CipherText,60) and
+      TRNLMemory.SecureIsEqual(Recovered,PlainText3,60) then begin
+    RNLSelfTestSucceeded;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   // Without these three, a Decrypt which returned true unconditionally would pass everything above.
+   // Each also checks that a refusal leaves the caller's buffer as it was.
+   RNLSelfTestBegin('[AES-GCM '+Path+'] a tag with one bit turned over is refused ... ');
+   Move(Tag,DamagedTag,SizeOf(Tag));
+   DamagedTag[TagSize-1]:=DamagedTag[TagSize-1] xor $80;
+   FillChar(Recovered,SizeOf(Recovered),$a5);
+   if not GCM.Decrypt(Recovered,Nonce3,DamagedTag,AssociatedData4,SizeOf(AssociatedData4),CipherText,60) then begin
+    Untouched:=true;
+    for Index:=0 to 59 do begin
+     if Recovered[Index]<>$a5 then begin
+      Untouched:=false;
+     end;
+    end;
+    if Untouched then begin
+     RNLSelfTestSucceeded;
+    end else begin
+     RNLSelfTestFailure;
+    end;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   RNLSelfTestBegin('[AES-GCM '+Path+'] and so is associated data which was changed on the way ... ');
+   Move(AssociatedData4,DamagedAssociatedData,SizeOf(AssociatedData4));
+   DamagedAssociatedData[0]:=DamagedAssociatedData[0] xor 1;
+   if not GCM.Decrypt(Recovered,Nonce3,Tag,DamagedAssociatedData,SizeOf(DamagedAssociatedData),CipherText,60) then begin
+    RNLSelfTestSucceeded;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   RNLSelfTestBegin('[AES-GCM '+Path+'] and so is a ciphertext changed in its last byte ... ');
+   CipherText[59]:=CipherText[59] xor 1;
+   if not GCM.Decrypt(Recovered,Nonce3,Tag,AssociatedData4,SizeOf(AssociatedData4),CipherText,60) then begin
+    RNLSelfTestSucceeded;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   // The record layer encrypts in place, into the buffer the plaintext was in
+   RNLSelfTestBegin('[AES-GCM '+Path+'] in place, the buffer encrypted onto itself ... ');
+   Move(PlainText3,CipherText,SizeOf(PlainText3));
+   if GCM.Initialize(Key3,SizeOf(Key3)) and
+      GCM.Encrypt(CipherText,Tag,Nonce3,Zeros,0,CipherText,SizeOf(PlainText3)) and
+      TRNLMemory.SecureIsEqual(CipherText,CipherText3,SizeOf(CipherText3)) and
+      TRNLMemory.SecureIsEqual(Tag,Tag3,SizeOf(Tag3)) then begin
+    RNLSelfTestSucceeded;
+   end else begin
+    RNLSelfTestFailure;
+   end;
+
+   GCM.Clear;
+
+  end;
+ finally
+  TRNLAES.UseHardware(WasInUse);
+ end;
+
+end;
+
 // The same four RFC 4231 cases as HMAC-SHA-256, over the hash with the other block size. That is the
 // whole point of them being here: 128 rather than 64 is exactly what TRNLSHA512.Descriptor got wrong,
 // and case 6, whose key of 131 bytes is longer than one SHA-256 block but shorter than one SHA-512
@@ -16843,6 +18580,633 @@ end;
 // The vector below is written by hand rather than round tripped, because a round trip through this
 // record's own writer and reader would agree with itself about any layout at all - including one
 // which put the sequence number first, or the epoch in four bytes.
+// RFC 8448 section 3 as it travelled: the messages of the handshake, each with its four byte header,
+// which three self tests below hold the TLS 1.3 code against
+const RNLRFC8448ClientHello:array[0..195] of TRNLUInt8=
+       (
+        $01,$00,$00,$c0,$03,$03,$cb,$34,$ec,$b1,$e7,$81,
+        $63,$ba,$1c,$38,$c6,$da,$cb,$19,$6a,$6d,$ff,$a2,
+        $1a,$8d,$99,$12,$ec,$18,$a2,$ef,$62,$83,$02,$4d,
+        $ec,$e7,$00,$00,$06,$13,$01,$13,$03,$13,$02,$01,
+        $00,$00,$91,$00,$00,$00,$0b,$00,$09,$00,$00,$06,
+        $73,$65,$72,$76,$65,$72,$ff,$01,$00,$01,$00,$00,
+        $0a,$00,$14,$00,$12,$00,$1d,$00,$17,$00,$18,$00,
+        $19,$01,$00,$01,$01,$01,$02,$01,$03,$01,$04,$00,
+        $23,$00,$00,$00,$33,$00,$26,$00,$24,$00,$1d,$00,
+        $20,$99,$38,$1d,$e5,$60,$e4,$bd,$43,$d2,$3d,$8e,
+        $43,$5a,$7d,$ba,$fe,$b3,$c0,$6e,$51,$c1,$3c,$ae,
+        $4d,$54,$13,$69,$1e,$52,$9a,$af,$2c,$00,$2b,$00,
+        $03,$02,$03,$04,$00,$0d,$00,$20,$00,$1e,$04,$03,
+        $05,$03,$06,$03,$02,$03,$08,$04,$08,$05,$08,$06,
+        $04,$01,$05,$01,$06,$01,$02,$01,$04,$02,$05,$02,
+        $06,$02,$02,$02,$00,$2d,$00,$02,$01,$01,$00,$1c,
+        $00,$02,$40,$01
+       );
+      RNLRFC8448ServerHello:array[0..89] of TRNLUInt8=
+       (
+        $02,$00,$00,$56,$03,$03,$a6,$af,$06,$a4,$12,$18,
+        $60,$dc,$5e,$6e,$60,$24,$9c,$d3,$4c,$95,$93,$0c,
+        $8a,$c5,$cb,$14,$34,$da,$c1,$55,$77,$2e,$d3,$e2,
+        $69,$28,$00,$13,$01,$00,$00,$2e,$00,$33,$00,$24,
+        $00,$1d,$00,$20,$c9,$82,$88,$76,$11,$20,$95,$fe,
+        $66,$76,$2b,$db,$f7,$c6,$72,$e1,$56,$d6,$cc,$25,
+        $3b,$83,$3d,$f1,$dd,$69,$b1,$b0,$4e,$75,$1f,$0f,
+        $00,$2b,$00,$02,$03,$04
+       );
+      RNLRFC8448EncryptedExtensions:array[0..39] of TRNLUInt8=
+       (
+        $08,$00,$00,$24,$00,$22,$00,$0a,$00,$14,$00,$12,
+        $00,$1d,$00,$17,$00,$18,$00,$19,$01,$00,$01,$01,
+        $01,$02,$01,$03,$01,$04,$00,$1c,$00,$02,$40,$01,
+        $00,$00,$00,$00
+       );
+      RNLRFC8448CertificateVerify:array[0..135] of TRNLUInt8=
+       (
+        $0f,$00,$00,$84,$08,$04,$00,$80,$5a,$74,$7c,$5d,
+        $88,$fa,$9b,$d2,$e5,$5a,$b0,$85,$a6,$10,$15,$b7,
+        $21,$1f,$82,$4c,$d4,$84,$14,$5a,$b3,$ff,$52,$f1,
+        $fd,$a8,$47,$7b,$0b,$7a,$bc,$90,$db,$78,$e2,$d3,
+        $3a,$5c,$14,$1a,$07,$86,$53,$fa,$6b,$ef,$78,$0c,
+        $5e,$a2,$48,$ee,$aa,$a7,$85,$c4,$f3,$94,$ca,$b6,
+        $d3,$0b,$be,$8d,$48,$59,$ee,$51,$1f,$60,$29,$57,
+        $b1,$54,$11,$ac,$02,$76,$71,$45,$9e,$46,$44,$5c,
+        $9e,$a5,$8c,$18,$1e,$81,$8e,$95,$b8,$c3,$fb,$0b,
+        $f3,$27,$84,$09,$d3,$be,$15,$2a,$3d,$a5,$04,$3e,
+        $06,$3d,$da,$65,$cd,$f5,$ae,$a2,$0d,$53,$df,$ac,
+        $d4,$2f,$74,$f3
+       );
+      RNLRFC8448ServerFinished:array[0..35] of TRNLUInt8=
+       (
+        $14,$00,$00,$20,$9b,$9b,$14,$1d,$90,$63,$37,$fb,
+        $d2,$cb,$dc,$e7,$1d,$f4,$de,$da,$4a,$b4,$2c,$30,
+        $95,$72,$cb,$7f,$ff,$ee,$54,$54,$b7,$8f,$07,$18
+       );
+      RNLRFC8448ClientFinished:array[0..35] of TRNLUInt8=
+       (
+        $14,$00,$00,$20,$a8,$ec,$43,$6d,$67,$76,$34,$ae,
+        $52,$5a,$c1,$fc,$eb,$e1,$1a,$03,$9e,$c1,$76,$94,
+        $fa,$c6,$e9,$85,$27,$b6,$42,$f2,$ed,$d5,$ce,$61
+       );
+      // The Certificate message is the certificate above in its envelope: request context, list
+      // length, entry length - and the empty extension list behind it
+      RNLRFC8448CertificatePrefix:array[0..10] of TRNLUInt8=
+       (
+        $0b,$00,$01,$b9,$00,$00,$01,$b5,$00,$01,$b0
+       );
+      RNLRFC8448ServerHandshakeTrafficSecret:array[0..31] of TRNLUInt8=
+       (
+        $b6,$7b,$7d,$69,$0c,$c1,$6c,$4e,$75,$e5,$42,$13,
+        $cb,$2d,$37,$b4,$e9,$c9,$12,$bc,$de,$d9,$10,$5d,
+        $42,$be,$fd,$59,$d3,$91,$ad,$38
+       );
+      RNLRFC8448ClientHandshakeTrafficSecret:array[0..31] of TRNLUInt8=
+       (
+        $b3,$ed,$db,$12,$6e,$06,$7f,$35,$a7,$80,$b3,$ab,
+        $f4,$5e,$2d,$8f,$3b,$1a,$95,$07,$38,$f5,$2e,$96,
+        $00,$74,$6a,$0e,$27,$a5,$5a,$21
+       );
+      RNLRFC8448ClientApplicationTrafficSecret:array[0..31] of TRNLUInt8=
+       (
+        $9e,$40,$64,$6c,$e7,$9a,$7f,$9d,$c0,$5a,$f8,$88,
+        $9b,$ce,$65,$52,$87,$5a,$fa,$0b,$06,$df,$00,$87,
+        $f7,$92,$eb,$b7,$c1,$75,$04,$a5
+       );
+      RNLRFC8448ServerApplicationTrafficSecret:array[0..31] of TRNLUInt8=
+       (
+        $a1,$1a,$f9,$f0,$55,$31,$f8,$56,$ad,$47,$11,$6b,
+        $45,$a9,$50,$32,$82,$04,$b4,$f4,$4b,$fb,$6b,$3a,
+        $4b,$4f,$1f,$3f,$cb,$63,$16,$43
+       );
+
+// RFC 8448 section 3, record by record: every protected record of the handshake and after it, in both
+// directions, with AES-128-GCM keys from the four traffic secrets the RFC prints. Written records are
+// held against the printed bytes, read ones have to open - and since the tag covers everything, a
+// record which opens was read with the right key, the right nonce and the right header.
+class procedure TRNLTLS13Record.SelfTest;
+const ServerFlightRecord:array[0..678] of TRNLUInt8=
+       (
+        $17,$03,$03,$02,$a2,$d1,$ff,$33,$4a,$56,$f5,$bf,
+        $f6,$59,$4a,$07,$cc,$87,$b5,$80,$23,$3f,$50,$0f,
+        $45,$e4,$89,$e7,$f3,$3a,$f3,$5e,$df,$78,$69,$fc,
+        $f4,$0a,$a4,$0a,$a2,$b8,$ea,$73,$f8,$48,$a7,$ca,
+        $07,$61,$2e,$f9,$f9,$45,$cb,$96,$0b,$40,$68,$90,
+        $51,$23,$ea,$78,$b1,$11,$b4,$29,$ba,$91,$91,$cd,
+        $05,$d2,$a3,$89,$28,$0f,$52,$61,$34,$aa,$dc,$7f,
+        $c7,$8c,$4b,$72,$9d,$f8,$28,$b5,$ec,$f7,$b1,$3b,
+        $d9,$ae,$fb,$0e,$57,$f2,$71,$58,$5b,$8e,$a9,$bb,
+        $35,$5c,$7c,$79,$02,$07,$16,$cf,$b9,$b1,$18,$3e,
+        $f3,$ab,$20,$e3,$7d,$57,$a6,$b9,$d7,$47,$76,$09,
+        $ae,$e6,$e1,$22,$a4,$cf,$51,$42,$73,$25,$25,$0c,
+        $7d,$0e,$50,$92,$89,$44,$4c,$9b,$3a,$64,$8f,$1d,
+        $71,$03,$5d,$2e,$d6,$5b,$0e,$3c,$dd,$0c,$ba,$e8,
+        $bf,$2d,$0b,$22,$78,$12,$cb,$b3,$60,$98,$72,$55,
+        $cc,$74,$41,$10,$c4,$53,$ba,$a4,$fc,$d6,$10,$92,
+        $8d,$80,$98,$10,$e4,$b7,$ed,$1a,$8f,$d9,$91,$f0,
+        $6a,$a6,$24,$82,$04,$79,$7e,$36,$a6,$a7,$3b,$70,
+        $a2,$55,$9c,$09,$ea,$d6,$86,$94,$5b,$a2,$46,$ab,
+        $66,$e5,$ed,$d8,$04,$4b,$4c,$6d,$e3,$fc,$f2,$a8,
+        $94,$41,$ac,$66,$27,$2f,$d8,$fb,$33,$0e,$f8,$19,
+        $05,$79,$b3,$68,$45,$96,$c9,$60,$bd,$59,$6e,$ea,
+        $52,$0a,$56,$a8,$d6,$50,$f5,$63,$aa,$d2,$74,$09,
+        $96,$0d,$ca,$63,$d3,$e6,$88,$61,$1e,$a5,$e2,$2f,
+        $44,$15,$cf,$95,$38,$d5,$1a,$20,$0c,$27,$03,$42,
+        $72,$96,$8a,$26,$4e,$d6,$54,$0c,$84,$83,$8d,$89,
+        $f7,$2c,$24,$46,$1a,$ad,$6d,$26,$f5,$9e,$ca,$ba,
+        $9a,$cb,$bb,$31,$7b,$66,$d9,$02,$f4,$f2,$92,$a3,
+        $6a,$c1,$b6,$39,$c6,$37,$ce,$34,$31,$17,$b6,$59,
+        $62,$22,$45,$31,$7b,$49,$ee,$da,$0c,$62,$58,$f1,
+        $00,$d7,$d9,$61,$ff,$b1,$38,$64,$7e,$92,$ea,$33,
+        $0f,$ae,$ea,$6d,$fa,$31,$c7,$a8,$4d,$c3,$bd,$7e,
+        $1b,$7a,$6c,$71,$78,$af,$36,$87,$90,$18,$e3,$f2,
+        $52,$10,$7f,$24,$3d,$24,$3d,$c7,$33,$9d,$56,$84,
+        $c8,$b0,$37,$8b,$f3,$02,$44,$da,$8c,$87,$c8,$43,
+        $f5,$e5,$6e,$b4,$c5,$e8,$28,$0a,$2b,$48,$05,$2c,
+        $f9,$3b,$16,$49,$9a,$66,$db,$7c,$ca,$71,$e4,$59,
+        $94,$26,$f7,$d4,$61,$e6,$6f,$99,$88,$2b,$d8,$9f,
+        $c5,$08,$00,$be,$cc,$a6,$2d,$6c,$74,$11,$6d,$bd,
+        $29,$72,$fd,$a1,$fa,$80,$f8,$5d,$f8,$81,$ed,$be,
+        $5a,$37,$66,$89,$36,$b3,$35,$58,$3b,$59,$91,$86,
+        $dc,$5c,$69,$18,$a3,$96,$fa,$48,$a1,$81,$d6,$b6,
+        $fa,$4f,$9d,$62,$d5,$13,$af,$bb,$99,$2f,$2b,$99,
+        $2f,$67,$f8,$af,$e6,$7f,$76,$91,$3f,$a3,$88,$cb,
+        $56,$30,$c8,$ca,$01,$e0,$c6,$5d,$11,$c6,$6a,$1e,
+        $2a,$c4,$c8,$59,$77,$b7,$c7,$a6,$99,$9b,$bf,$10,
+        $dc,$35,$ae,$69,$f5,$51,$56,$14,$63,$6c,$0b,$9b,
+        $68,$c1,$9e,$d2,$e3,$1c,$0b,$3b,$66,$76,$30,$38,
+        $eb,$ba,$42,$f3,$b3,$8e,$dc,$03,$99,$f3,$a9,$f2,
+        $3f,$aa,$63,$97,$8c,$31,$7f,$c9,$fa,$66,$a7,$3f,
+        $60,$f0,$50,$4d,$e9,$3b,$5b,$84,$5e,$27,$55,$92,
+        $c1,$23,$35,$ee,$34,$0b,$bc,$4f,$dd,$d5,$02,$78,
+        $40,$16,$e4,$b3,$be,$7e,$f0,$4d,$da,$49,$f4,$b4,
+        $40,$a3,$0c,$b5,$d2,$af,$93,$98,$28,$fd,$4a,$e3,
+        $79,$4e,$44,$f9,$4d,$f5,$a6,$31,$ed,$e4,$2c,$17,
+        $19,$bf,$da,$bf,$02,$53,$fe,$51,$75,$be,$89,$8e,
+        $75,$0e,$dc,$53,$37,$0d,$2b
+       );
+      ClientFinishedRecord:array[0..57] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$35,$75,$ec,$4d,$c2,$38,$cc,$e6,
+        $0b,$29,$80,$44,$a7,$1e,$21,$9c,$56,$cc,$77,$b0,
+        $51,$7f,$e9,$b9,$3c,$7a,$4b,$fc,$44,$d8,$7f,$38,
+        $f8,$03,$38,$ac,$98,$fc,$46,$de,$b3,$84,$bd,$1c,
+        $ae,$ac,$ab,$68,$67,$d7,$26,$c4,$05,$46
+       );
+      NewSessionTicketRecord:array[0..226] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$de,$3a,$6b,$8f,$90,$41,$4a,$97,
+        $d6,$95,$9c,$34,$87,$68,$0d,$e5,$13,$4a,$2b,$24,
+        $0e,$6c,$ff,$ac,$11,$6e,$95,$d4,$1d,$6a,$f8,$f6,
+        $b5,$80,$dc,$f3,$d1,$1d,$63,$c7,$58,$db,$28,$9a,
+        $01,$59,$40,$25,$2f,$55,$71,$3e,$06,$1d,$c1,$3e,
+        $07,$88,$91,$a3,$8e,$fb,$cf,$57,$53,$ad,$8e,$f1,
+        $70,$ad,$3c,$73,$53,$d1,$6d,$9d,$a7,$73,$b9,$ca,
+        $7f,$2b,$9f,$a1,$b6,$c0,$d4,$a3,$d0,$3f,$75,$e0,
+        $9c,$30,$ba,$1e,$62,$97,$2a,$c4,$6f,$75,$f7,$b9,
+        $81,$be,$63,$43,$9b,$29,$99,$ce,$13,$06,$46,$15,
+        $13,$98,$91,$d5,$e4,$c5,$b4,$06,$f1,$6e,$3f,$c1,
+        $81,$a7,$7c,$a4,$75,$84,$00,$25,$db,$2f,$0a,$77,
+        $f8,$1b,$5a,$b0,$5b,$94,$c0,$13,$46,$75,$5f,$69,
+        $23,$2c,$86,$51,$9d,$86,$cb,$ee,$ac,$87,$aa,$c3,
+        $47,$d1,$43,$f9,$60,$5d,$64,$f6,$50,$db,$4d,$02,
+        $3e,$70,$e9,$52,$ca,$49,$fe,$51,$37,$12,$1c,$74,
+        $bc,$26,$97,$68,$7e,$24,$87,$46,$d6,$df,$35,$30,
+        $05,$f3,$bc,$e1,$86,$96,$12,$9c,$81,$53,$55,$6b,
+        $3b,$6c,$67,$79,$b3,$7b,$f1,$59,$85,$68,$4f
+       );
+      ClientApplicationDataRecord:array[0..71] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$43,$a2,$3f,$70,$54,$b6,$2c,$94,
+        $d0,$af,$fa,$fe,$82,$28,$ba,$55,$cb,$ef,$ac,$ea,
+        $42,$f9,$14,$aa,$66,$bc,$ab,$3f,$2b,$98,$19,$a8,
+        $a5,$b4,$6b,$39,$5b,$d5,$4a,$9a,$20,$44,$1e,$2b,
+        $62,$97,$4e,$1f,$5a,$62,$92,$a2,$97,$70,$14,$bd,
+        $1e,$3d,$ea,$e6,$3a,$ee,$bb,$21,$69,$49,$15,$e4
+       );
+      ServerApplicationDataRecord:array[0..71] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$43,$2e,$93,$7e,$11,$ef,$4a,$c7,
+        $40,$e5,$38,$ad,$36,$00,$5f,$c4,$a4,$69,$32,$fc,
+        $32,$25,$d0,$5f,$82,$aa,$1b,$36,$e3,$0e,$fa,$f9,
+        $7d,$90,$e6,$df,$fc,$60,$2d,$cb,$50,$1a,$59,$a8,
+        $fc,$c4,$9c,$4b,$f2,$e5,$f0,$a2,$1c,$00,$47,$c2,
+        $ab,$f3,$32,$54,$0d,$d0,$32,$e1,$67,$c2,$95,$5d
+       );
+      ClientAlertRecord:array[0..23] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$13,$c9,$87,$27,$60,$65,$56,$66,
+        $b7,$4d,$7f,$f1,$15,$3e,$fd,$6d,$b6,$d0,$b0,$e3
+       );
+      ServerAlertRecord:array[0..23] of TRNLUInt8=
+       (
+        $17,$03,$03,$00,$13,$b5,$8f,$d6,$71,$66,$eb,$f5,
+        $99,$d2,$47,$20,$cf,$be,$7e,$fa,$7a,$88,$64,$a9
+       );
+var Reader,Writer:TRNLTLS13AEAD;
+    Content:array[0..MaximumCipherTextSize-1] of TRNLUInt8;
+    Expected:array[0..1023] of TRNLUInt8;
+    Written:array[0..MaximumRecordSize-1] of TRNLUInt8;
+    Damaged:array[0..SizeOf(ClientFinishedRecord)-1] of TRNLUInt8;
+    ApplicationData:array[0..49] of TRNLUInt8;
+    CloseNotify:array[0..1] of TRNLUInt8;
+    ContentSize,WrittenSize,ExpectedSize,Index:TRNLSizeInt;
+    ContentType:TRNLUInt8;
+begin
+
+ // The server's flight is the four messages, one after the other, in one record
+ ExpectedSize:=0;
+ Move(RNLRFC8448EncryptedExtensions,Expected[ExpectedSize],SizeOf(RNLRFC8448EncryptedExtensions));
+ inc(ExpectedSize,SizeOf(RNLRFC8448EncryptedExtensions));
+ Move(RNLRFC8448CertificatePrefix,Expected[ExpectedSize],SizeOf(RNLRFC8448CertificatePrefix));
+ inc(ExpectedSize,SizeOf(RNLRFC8448CertificatePrefix));
+ Move(RNLRFC8448ServerCertificate,Expected[ExpectedSize],SizeOf(RNLRFC8448ServerCertificate));
+ inc(ExpectedSize,SizeOf(RNLRFC8448ServerCertificate));
+ Expected[ExpectedSize]:=0;
+ Expected[ExpectedSize+1]:=0;
+ inc(ExpectedSize,2);
+ Move(RNLRFC8448CertificateVerify,Expected[ExpectedSize],SizeOf(RNLRFC8448CertificateVerify));
+ inc(ExpectedSize,SizeOf(RNLRFC8448CertificateVerify));
+ Move(RNLRFC8448ServerFinished,Expected[ExpectedSize],SizeOf(RNLRFC8448ServerFinished));
+ inc(ExpectedSize,SizeOf(RNLRFC8448ServerFinished));
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the server''s protected flight opens to its four messages ... ');
+ if Reader.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                      RNLRFC8448ServerHandshakeTrafficSecret,SizeOf(RNLRFC8448ServerHandshakeTrafficSecret)) and
+    Unprotect(Content,ContentSize,ContentType,Reader,ServerFlightRecord,SizeOf(ServerFlightRecord)) and
+    (ContentType=CONTENT_TYPE_HANDSHAKE) and (ContentSize=ExpectedSize) and
+    TRNLMemory.SecureIsEqual(Content,Expected,ExpectedSize) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the client''s Finished is protected byte for byte as printed ... ');
+ if Writer.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                      RNLRFC8448ClientHandshakeTrafficSecret,SizeOf(RNLRFC8448ClientHandshakeTrafficSecret)) and
+    Protect(Written,WrittenSize,SizeOf(Written),Writer,CONTENT_TYPE_HANDSHAKE,
+            RNLRFC8448ClientFinished,SizeOf(RNLRFC8448ClientFinished)) and
+    (WrittenSize=SizeOf(ClientFinishedRecord)) and
+    TRNLMemory.SecureIsEqual(Written,ClientFinishedRecord,SizeOf(ClientFinishedRecord)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the NewSessionTicket opens under the server''s application keys ... ');
+ if Reader.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                      RNLRFC8448ServerApplicationTrafficSecret,SizeOf(RNLRFC8448ServerApplicationTrafficSecret)) and
+    Unprotect(Content,ContentSize,ContentType,Reader,NewSessionTicketRecord,SizeOf(NewSessionTicketRecord)) and
+    (ContentType=CONTENT_TYPE_HANDSHAKE) and (ContentSize=205) and
+    (Content[0]=4) and (Content[1]=0) and (Content[2]=0) and (Content[3]=$c9) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ for Index:=0 to SizeOf(ApplicationData)-1 do begin
+  ApplicationData[Index]:=Index;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the client''s application data is protected byte for byte ... ');
+ if Writer.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                      RNLRFC8448ClientApplicationTrafficSecret,SizeOf(RNLRFC8448ClientApplicationTrafficSecret)) and
+    Protect(Written,WrittenSize,SizeOf(Written),Writer,CONTENT_TYPE_APPLICATION_DATA,
+            ApplicationData,SizeOf(ApplicationData)) and
+    (WrittenSize=SizeOf(ClientApplicationDataRecord)) and
+    TRNLMemory.SecureIsEqual(Written,ClientApplicationDataRecord,SizeOf(ClientApplicationDataRecord)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // The ticket used up sequence number zero of the server's application keys, so this one is number
+ // one - which is the whole of what tells a stream's record layer from DTLS's
+ RNLSelfTestBegin('[TLS1.3] and the server''s opens behind the ticket, at sequence number one ... ');
+ if Unprotect(Content,ContentSize,ContentType,Reader,ServerApplicationDataRecord,SizeOf(ServerApplicationDataRecord)) and
+    (ContentType=CONTENT_TYPE_APPLICATION_DATA) and (ContentSize=SizeOf(ApplicationData)) and
+    TRNLMemory.SecureIsEqual(Content,ApplicationData,SizeOf(ApplicationData)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, both close_notify alerts, the client''s written and the server''s read ... ');
+ CloseNotify[0]:=1;
+ CloseNotify[1]:=0;
+ if Protect(Written,WrittenSize,SizeOf(Written),Writer,CONTENT_TYPE_ALERT,CloseNotify,SizeOf(CloseNotify)) and
+    (WrittenSize=SizeOf(ClientAlertRecord)) and
+    TRNLMemory.SecureIsEqual(Written,ClientAlertRecord,SizeOf(ClientAlertRecord)) and
+    Unprotect(Content,ContentSize,ContentType,Reader,ServerAlertRecord,SizeOf(ServerAlertRecord)) and
+    (ContentType=CONTENT_TYPE_ALERT) and (ContentSize=2) and
+    TRNLMemory.SecureIsEqual(Content,CloseNotify,SizeOf(CloseNotify)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] one bit of the tag turned over is refused, and so is a length one past the record ... ');
+ Move(ClientFinishedRecord,Damaged,SizeOf(Damaged));
+ Damaged[SizeOf(Damaged)-1]:=Damaged[SizeOf(Damaged)-1] xor 1;
+ if Reader.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                      RNLRFC8448ClientHandshakeTrafficSecret,SizeOf(RNLRFC8448ClientHandshakeTrafficSecret)) and
+    (not Unprotect(Content,ContentSize,ContentType,Reader,Damaged,SizeOf(Damaged))) then begin
+  Move(ClientFinishedRecord,Damaged,SizeOf(Damaged));
+  Damaged[4]:=Damaged[4]+1;
+  if Reader.Initialize(TRNLTLS13CipherSuite.AES_128_GCM_SHA256,
+                       RNLRFC8448ClientHandshakeTrafficSecret,SizeOf(RNLRFC8448ClientHandshakeTrafficSecret)) and
+     (not Unprotect(Content,ContentSize,ContentType,Reader,Damaged,SizeOf(Damaged))) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // RFC 8446 section 5.4: an inner plaintext of nothing but zeros has no content type, and that is an
+ // unexpected message rather than an empty record of some type
+ RNLSelfTestBegin('[TLS1.3] a record which opens to nothing but zeros has no type and is refused ... ');
+ if Writer.Initialize(TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256,
+                      RNLRFC8448ClientHandshakeTrafficSecret,SizeOf(RNLRFC8448ClientHandshakeTrafficSecret)) and
+    Reader.Initialize(TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256,
+                      RNLRFC8448ClientHandshakeTrafficSecret,SizeOf(RNLRFC8448ClientHandshakeTrafficSecret)) and
+    Protect(Written,WrittenSize,SizeOf(Written),Writer,0,ApplicationData,0) and
+    (not Unprotect(Content,ContentSize,ContentType,Reader,Written,WrittenSize)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ Reader.Clear;
+ Writer.Clear;
+
+end;
+
+// The handshake of RFC 8448 section 3 above the record layer: the transcript, the CertificateVerify
+// and both Finished messages, each against what the RFC prints or what follows from it. And section 5
+// for the restart after a HelloRetryRequest, against the transcript hash the RFC prints there.
+class procedure TRNLTLS13Transcript.SelfTest;
+const TranscriptThroughCertificate:array[0..31] of TRNLUInt8=
+       (
+        $76,$4d,$66,$32,$b3,$c3,$5c,$3f,$32,$05,$e3,$49,
+        $9a,$c3,$ed,$ba,$ab,$b8,$82,$95,$fb,$a7,$51,$46,
+        $1d,$36,$78,$e2,$e5,$ea,$06,$87
+       );
+      // RFC 8448 section 5: the first ClientHello, the HelloRetryRequest, the second ClientHello and
+      // the ServerHello, and the transcript hash the RFC prints for deriving "c hs traffic" from them
+      RetryFirstClientHello:array[0..179] of TRNLUInt8=
+       (
+        $01,$00,$00,$b0,$03,$03,$b0,$b1,$c5,$a5,$aa,$37,
+        $c5,$91,$9f,$2e,$d1,$d5,$c6,$ff,$f7,$fc,$b7,$84,
+        $97,$16,$94,$5a,$2b,$8c,$ee,$92,$58,$a3,$46,$67,
+        $7b,$6f,$00,$00,$06,$13,$01,$13,$03,$13,$02,$01,
+        $00,$00,$81,$00,$00,$00,$0b,$00,$09,$00,$00,$06,
+        $73,$65,$72,$76,$65,$72,$ff,$01,$00,$01,$00,$00,
+        $0a,$00,$08,$00,$06,$00,$1d,$00,$17,$00,$18,$00,
+        $33,$00,$26,$00,$24,$00,$1d,$00,$20,$e8,$e8,$e3,
+        $f3,$b9,$3a,$25,$ed,$97,$a1,$4a,$7d,$ca,$cb,$8a,
+        $27,$2c,$62,$88,$e5,$85,$c6,$48,$4d,$05,$26,$2f,
+        $ca,$d0,$62,$ad,$1f,$00,$2b,$00,$03,$02,$03,$04,
+        $00,$0d,$00,$20,$00,$1e,$04,$03,$05,$03,$06,$03,
+        $02,$03,$08,$04,$08,$05,$08,$06,$04,$01,$05,$01,
+        $06,$01,$02,$01,$04,$02,$05,$02,$06,$02,$02,$02,
+        $00,$2d,$00,$02,$01,$01,$00,$1c,$00,$02,$40,$01
+       );
+      RetryHelloRetryRequest:array[0..175] of TRNLUInt8=
+       (
+        $02,$00,$00,$ac,$03,$03,$cf,$21,$ad,$74,$e5,$9a,
+        $61,$11,$be,$1d,$8c,$02,$1e,$65,$b8,$91,$c2,$a2,
+        $11,$16,$7a,$bb,$8c,$5e,$07,$9e,$09,$e2,$c8,$a8,
+        $33,$9c,$00,$13,$01,$00,$00,$84,$00,$33,$00,$02,
+        $00,$17,$00,$2c,$00,$74,$00,$72,$71,$dc,$d0,$4b,
+        $b8,$8b,$c3,$18,$91,$19,$39,$8a,$00,$00,$00,$00,
+        $ee,$fa,$fc,$76,$c1,$46,$b8,$23,$b0,$96,$f8,$aa,
+        $ca,$d3,$65,$dd,$00,$30,$95,$3f,$4e,$df,$62,$56,
+        $36,$e5,$f2,$1b,$b2,$e2,$3f,$cc,$65,$4b,$1b,$5b,
+        $40,$31,$8d,$10,$d1,$37,$ab,$cb,$b8,$75,$74,$e3,
+        $6e,$8a,$1f,$02,$5f,$7d,$fa,$5d,$6e,$50,$78,$1b,
+        $5e,$da,$4a,$a1,$5b,$0c,$8b,$e7,$78,$25,$7d,$16,
+        $aa,$30,$30,$e9,$e7,$84,$1d,$d9,$e4,$c0,$34,$22,
+        $67,$e8,$ca,$0c,$af,$57,$1f,$b2,$b7,$cf,$f0,$f9,
+        $34,$b0,$00,$2b,$00,$02,$03,$04
+       );
+      RetrySecondClientHello:array[0..511] of TRNLUInt8=
+       (
+        $01,$00,$01,$fc,$03,$03,$b0,$b1,$c5,$a5,$aa,$37,
+        $c5,$91,$9f,$2e,$d1,$d5,$c6,$ff,$f7,$fc,$b7,$84,
+        $97,$16,$94,$5a,$2b,$8c,$ee,$92,$58,$a3,$46,$67,
+        $7b,$6f,$00,$00,$06,$13,$01,$13,$03,$13,$02,$01,
+        $00,$01,$cd,$00,$00,$00,$0b,$00,$09,$00,$00,$06,
+        $73,$65,$72,$76,$65,$72,$ff,$01,$00,$01,$00,$00,
+        $0a,$00,$08,$00,$06,$00,$1d,$00,$17,$00,$18,$00,
+        $33,$00,$47,$00,$45,$00,$17,$00,$41,$04,$a6,$da,
+        $73,$92,$ec,$59,$1e,$17,$ab,$fd,$53,$59,$64,$b9,
+        $98,$94,$d1,$3b,$ef,$b2,$21,$b3,$de,$f2,$eb,$e3,
+        $83,$0e,$ac,$8f,$01,$51,$81,$26,$77,$c4,$d6,$d2,
+        $23,$7e,$85,$cf,$01,$d6,$91,$0c,$fb,$83,$95,$4e,
+        $76,$ba,$73,$52,$83,$05,$34,$15,$98,$97,$e8,$06,
+        $57,$80,$00,$2b,$00,$03,$02,$03,$04,$00,$0d,$00,
+        $20,$00,$1e,$04,$03,$05,$03,$06,$03,$02,$03,$08,
+        $04,$08,$05,$08,$06,$04,$01,$05,$01,$06,$01,$02,
+        $01,$04,$02,$05,$02,$06,$02,$02,$02,$00,$2c,$00,
+        $74,$00,$72,$71,$dc,$d0,$4b,$b8,$8b,$c3,$18,$91,
+        $19,$39,$8a,$00,$00,$00,$00,$ee,$fa,$fc,$76,$c1,
+        $46,$b8,$23,$b0,$96,$f8,$aa,$ca,$d3,$65,$dd,$00,
+        $30,$95,$3f,$4e,$df,$62,$56,$36,$e5,$f2,$1b,$b2,
+        $e2,$3f,$cc,$65,$4b,$1b,$5b,$40,$31,$8d,$10,$d1,
+        $37,$ab,$cb,$b8,$75,$74,$e3,$6e,$8a,$1f,$02,$5f,
+        $7d,$fa,$5d,$6e,$50,$78,$1b,$5e,$da,$4a,$a1,$5b,
+        $0c,$8b,$e7,$78,$25,$7d,$16,$aa,$30,$30,$e9,$e7,
+        $84,$1d,$d9,$e4,$c0,$34,$22,$67,$e8,$ca,$0c,$af,
+        $57,$1f,$b2,$b7,$cf,$f0,$f9,$34,$b0,$00,$2d,$00,
+        $02,$01,$01,$00,$1c,$00,$02,$40,$01,$00,$15,$00,
+        $af,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,
+        $00,$00,$00,$00,$00,$00,$00,$00
+       );
+      RetryServerHello:array[0..122] of TRNLUInt8=
+       (
+        $02,$00,$00,$77,$03,$03,$bb,$34,$1d,$84,$7f,$d7,
+        $89,$c4,$7c,$38,$71,$72,$dc,$0c,$9b,$f1,$47,$fc,
+        $ca,$cb,$50,$43,$d8,$6c,$a4,$c5,$98,$d3,$ff,$57,
+        $1b,$98,$00,$13,$01,$00,$00,$4f,$00,$33,$00,$45,
+        $00,$17,$00,$41,$04,$58,$3e,$05,$4b,$7a,$66,$67,
+        $2a,$e0,$20,$ad,$9d,$26,$86,$fc,$c8,$5b,$5a,$d4,
+        $1a,$13,$4a,$0f,$03,$ee,$72,$b8,$93,$05,$2b,$d8,
+        $5b,$4c,$8d,$e6,$77,$6f,$5b,$04,$ac,$07,$d8,$35,
+        $40,$ea,$b3,$e3,$d9,$c5,$47,$bc,$65,$28,$c4,$31,
+        $7d,$29,$46,$86,$09,$3a,$6c,$ad,$7d,$00,$2b,$00,
+        $02,$03,$04
+       );
+      RetryTranscript:array[0..31] of TRNLUInt8=
+       (
+        $8a,$a8,$e8,$28,$ec,$2f,$8a,$88,$4f,$ec,$95,$a3,
+        $13,$9d,$e0,$1c,$15,$a3,$da,$a7,$ff,$5b,$fc,$3f,
+        $4b,$fc,$c2,$1b,$43,$8d,$7b,$f8
+       );
+var Transcript:TRNLTLS13Transcript;
+    Hash,VerifyData:array[0..MaximumHashSize-1] of TRNLUInt8;
+    Certificate:TRNLDTLS13Certificate;
+    CertificateMessage:array[0..SizeOf(RNLRFC8448CertificatePrefix)+SizeOf(RNLRFC8448ServerCertificate)+1] of TRNLUInt8;
+    Leaf:TRNLX509Certificate;
+    Verify:TRNLDTLS13CertificateVerify;
+    Extensions:TRNLTLS13EncryptedExtensions;
+    ServerHello:TRNLDTLS13ServerHello;
+begin
+
+ Move(RNLRFC8448CertificatePrefix,CertificateMessage[0],SizeOf(RNLRFC8448CertificatePrefix));
+ Move(RNLRFC8448ServerCertificate,CertificateMessage[SizeOf(RNLRFC8448CertificatePrefix)],
+      SizeOf(RNLRFC8448ServerCertificate));
+ CertificateMessage[SizeOf(CertificateMessage)-2]:=0;
+ CertificateMessage[SizeOf(CertificateMessage)-1]:=0;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the transcript through the Certificate is what the CertificateVerify signs ... ');
+ if Transcript.Initialize(TRNLSHA256.Descriptor) then begin
+  Transcript.Add(RNLRFC8448ClientHello,SizeOf(RNLRFC8448ClientHello));
+  Transcript.Add(RNLRFC8448ServerHello,SizeOf(RNLRFC8448ServerHello));
+  Transcript.Add(RNLRFC8448EncryptedExtensions,SizeOf(RNLRFC8448EncryptedExtensions));
+  Transcript.Add(CertificateMessage,SizeOf(CertificateMessage));
+  Transcript.Snapshot(Hash);
+  if (Transcript.HashSize=32) and
+     TRNLMemory.SecureIsEqual(Hash,TranscriptThroughCertificate,SizeOf(TranscriptThroughCertificate)) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // The key is 1024 bits, which the RSA primitive takes and a TLS client must not: with the minimum
+ // the client uses the same signature has to be refused
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the CertificateVerify verifies under the key of the certificate, as RSA-PSS ... ');
+ if Certificate.Parse(CertificateMessage[4],SizeOf(CertificateMessage)-4) and
+    (Certificate.ChainLength=1) and
+    Leaf.Parse(Certificate.Chain[0].Data^[0],Certificate.Chain[0].Size) and
+    Verify.Parse(RNLRFC8448CertificateVerify[4],SizeOf(RNLRFC8448CertificateVerify)-4) and
+    (Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA256) and
+    Verify.VerifyWith(Leaf,Hash,32,1024) and
+    (not Verify.VerifyWith(Leaf,Hash,32,TRNLX509.MinimumRSAModulusBits)) and
+    (not Verify.VerifyWith(Leaf,Hash,32)) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the server''s Finished is the HMAC its handshake secret gives ... ');
+ Transcript.Add(RNLRFC8448CertificateVerify,SizeOf(RNLRFC8448CertificateVerify));
+ Transcript.Snapshot(Hash);
+ if TRNLDTLS13KeySchedule.ComputeVerifyData(TRNLSHA256.Descriptor,VerifyData,
+                                            RNLRFC8448ServerHandshakeTrafficSecret,
+                                            SizeOf(RNLRFC8448ServerHandshakeTrafficSecret),
+                                            Hash,32) and
+    TRNLMemory.SecureIsEqual(VerifyData,RNLRFC8448ServerFinished[4],32) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, and the client''s over the transcript through it ... ');
+ Transcript.Add(RNLRFC8448ServerFinished,SizeOf(RNLRFC8448ServerFinished));
+ Transcript.Snapshot(Hash);
+ if TRNLDTLS13KeySchedule.ComputeVerifyData(TRNLSHA256.Descriptor,VerifyData,
+                                            RNLRFC8448ClientHandshakeTrafficSecret,
+                                            SizeOf(RNLRFC8448ClientHandshakeTrafficSecret),
+                                            Hash,32) and
+    TRNLMemory.SecureIsEqual(VerifyData,RNLRFC8448ClientFinished[4],32) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // The RFC's client offered record_size_limit, so the server's EncryptedExtensions answers with it.
+ // This client offers no such thing, and the reader has to say an extension of that kind is there.
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the EncryptedExtensions, with the one this client never offers noted ... ');
+ if Extensions.Parse(RNLRFC8448EncryptedExtensions[4],SizeOf(RNLRFC8448EncryptedExtensions)-4) and
+    Extensions.HasServerName and Extensions.HasSupportedGroups and Extensions.HasOtherExtensions and
+    (not Extensions.HasProtocol) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 3, the ServerHello read as TLS, with the empty session id it echoes ... ');
+ if ServerHello.Parse(RNLRFC8448ServerHello[4],SizeOf(RNLRFC8448ServerHello)-4) and
+    (ServerHello.LegacyVersion=TRNLTLS13ClientHello.VERSION_TLS12) and
+    ServerHello.HasSupportedVersions and (ServerHello.SelectedVersion=TRNLTLS13ClientHello.VERSION_TLS13) and
+    (ServerHello.CipherSuite=TRNLTLS13CipherSuite.AES_128_GCM_SHA256) and
+    (ServerHello.LegacySessionIDEchoSize=0) and (not ServerHello.HasOtherExtensions) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ // RFC 8446 section 4.4.1: after a HelloRetryRequest the first ClientHello is replaced by a synthetic
+ // message carrying its hash. The anchor is the hash RFC 8448 section 5 prints, which a restart that
+ // forgot the header, got the length wrong or hashed the ClientHello itself would all miss.
+ RNLSelfTestBegin('[TLS1.3] RFC 8448 section 5, the transcript after a HelloRetryRequest starts from the first ClientHello''s hash ... ');
+ if Transcript.Initialize(TRNLSHA256.Descriptor) then begin
+  Transcript.Restart(RetryFirstClientHello,SizeOf(RetryFirstClientHello));
+  Transcript.Add(RetryHelloRetryRequest,SizeOf(RetryHelloRetryRequest));
+  Transcript.Add(RetrySecondClientHello,SizeOf(RetrySecondClientHello));
+  Transcript.Add(RetryServerHello,SizeOf(RetryServerHello));
+  Transcript.Snapshot(Hash);
+  if TRNLMemory.SecureIsEqual(Hash,RetryTranscript,SizeOf(RetryTranscript)) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] and the HelloRetryRequest of section 5 is recognised by its random ... ');
+ if ServerHello.Parse(RetryHelloRetryRequest[4],SizeOf(RetryHelloRetryRequest)-4) and
+    ServerHello.IsHelloRetryRequest and ServerHello.HasKeyShare and ServerHello.HasCookie then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ Transcript.Clear;
+
+end;
+
+class procedure TRNLTLS13ClientHello.SelfTest;
+begin
+
+ RNLSelfTestBegin('[TLS1.3] a host name goes into server_name, an IPv4 or IPv6 literal does not ... ');
+ if IsHostName('huggingface.co') and IsHostName('a') and IsHostName('1.example') and
+    (not IsHostName('')) and (not IsHostName('192.0.2.1')) and (not IsHostName('::1')) and
+    (not IsHostName('2001:db8::1')) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[TLS1.3] an ALPN answer is matched whole against the list that was offered ... ');
+ if OffersProtocol('h2,http/1.1','http/1.1') and OffersProtocol('h2,http/1.1','h2') and
+    OffersProtocol('http/1.1','http/1.1') and
+    (not OffersProtocol('h2,http/1.1','http/1')) and (not OffersProtocol('h2,http/1.1','2,h')) and
+    (not OffersProtocol('','http/1.1')) and (not OffersProtocol('http/1.1','')) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+end;
+
 class procedure TRNLDTLS13ACK.SelfTest;
 const // Two record numbers: epoch 2 sequence 1, and epoch 3 sequence 0. Thirty four bytes: the
       // uint16 length of thirty two, then two sixteen byte pairs of uint64s.
@@ -22139,6 +24503,401 @@ begin
                                 aSignatureR,aSignatureS,Curve);
 end;
 
+procedure TRNLRSAPublicKey.MontgomeryMultiply(out aResult:TLimbs;const aLeft,aRight:TLimbs);
+var Accumulator:array[0..MaximumLimbs+1] of TRNLUInt32;
+    Difference:TLimbs;
+    Outer,Inner:TRNLSizeInt;
+    Sum,Carry:TRNLUInt64;
+    Factor,Borrow,Mask:TRNLUInt32;
+begin
+
+ // CIOS, Koc, Acar and Kaliski, "Analyzing and comparing Montgomery multiplication algorithms",
+ // 1996: one row of the product, then the multiple of n which clears its lowest limb, which is then
+ // dropped - a division by 2^32 that costs nothing. After all rows that is a division by R.
+ FillChar(Accumulator,(fLimbs+2)*SizeOf(TRNLUInt32),#0);
+ for Outer:=0 to fLimbs-1 do begin
+  // Every sum below fits 64 bits exactly: (2^32-1)+(2^32-1)^2+(2^32-1) is 2^64-1
+  Carry:=0;
+  for Inner:=0 to fLimbs-1 do begin
+   Sum:=TRNLUInt64(Accumulator[Inner])+(TRNLUInt64(aLeft[Inner])*TRNLUInt64(aRight[Outer]))+Carry;
+   Accumulator[Inner]:=TRNLUInt32(Sum);
+   Carry:=Sum shr 32;
+  end;
+  Sum:=TRNLUInt64(Accumulator[fLimbs])+Carry;
+  Accumulator[fLimbs]:=TRNLUInt32(Sum);
+  Accumulator[fLimbs+1]:=TRNLUInt32(Sum shr 32);
+  Factor:=TRNLUInt32(Accumulator[0]*fInverse);
+  Sum:=TRNLUInt64(Accumulator[0])+(TRNLUInt64(Factor)*TRNLUInt64(fModulus[0]));
+  Carry:=Sum shr 32;
+  for Inner:=1 to fLimbs-1 do begin
+   Sum:=TRNLUInt64(Accumulator[Inner])+(TRNLUInt64(Factor)*TRNLUInt64(fModulus[Inner]))+Carry;
+   Accumulator[Inner-1]:=TRNLUInt32(Sum);
+   Carry:=Sum shr 32;
+  end;
+  Sum:=TRNLUInt64(Accumulator[fLimbs])+Carry;
+  Accumulator[fLimbs-1]:=TRNLUInt32(Sum);
+  Accumulator[fLimbs]:=Accumulator[fLimbs+1]+TRNLUInt32(Sum shr 32);
+ end;
+
+ // What is left is below 2n. n is subtracted once, and the difference is kept unless the
+ // subtraction borrowed past a top limb which had nothing to give.
+ Borrow:=0;
+ for Inner:=0 to fLimbs-1 do begin
+  Sum:=(TRNLUInt64(Accumulator[Inner])-TRNLUInt64(fModulus[Inner]))-TRNLUInt64(Borrow);
+  Difference[Inner]:=TRNLUInt32(Sum);
+  Borrow:=TRNLUInt32(Sum shr 63);
+ end;
+ Mask:=TRNLUInt32(0)-TRNLUInt32(ord((Accumulator[fLimbs]<>0) or (Borrow=0)) and 1);
+ for Inner:=0 to fLimbs-1 do begin
+  aResult[Inner]:=(Difference[Inner] and Mask) or (Accumulator[Inner] and not Mask);
+ end;
+ for Inner:=fLimbs to MaximumLimbs-1 do begin
+  aResult[Inner]:=0;
+ end;
+
+end;
+
+function TRNLRSAPublicKey.Initialize(const aModulus;const aModulusSize:TRNLSizeInt;
+                                     const aExponent;const aExponentSize:TRNLSizeInt):boolean;
+var Modulus,Exponent:PRNLUInt8Array;
+    ModulusSize,ExponentSize,Index,Limb,Shift,Step,Bits:TRNLSizeInt;
+    Top:TRNLUInt8;
+    Value,Difference:TLimbs;
+    Carry,NextCarry,Borrow,Inverse:TRNLUInt32;
+    Sum:TRNLUInt64;
+begin
+
+ FillChar(self,SizeOf(TRNLRSAPublicKey),#0);
+ result:=false;
+
+ // A DER INTEGER puts a zero byte in front of anything whose top bit is set, so that it does not
+ // read as negative. That byte is not part of the number.
+ Modulus:=@aModulus;
+ ModulusSize:=aModulusSize;
+ while (ModulusSize>0) and (Modulus^[0]=0) do begin
+  Modulus:=@Modulus^[1];
+  dec(ModulusSize);
+ end;
+ Exponent:=@aExponent;
+ ExponentSize:=aExponentSize;
+ while (ExponentSize>0) and (Exponent^[0]=0) do begin
+  Exponent:=@Exponent^[1];
+  dec(ExponentSize);
+ end;
+ if (ModulusSize<1) or (ModulusSize>MaximumModulusSize) or
+    (ExponentSize<1) or (ExponentSize>SizeOf(TRNLUInt32)) then begin
+  exit;
+ end;
+
+ Bits:=(ModulusSize-1)*8;
+ Top:=Modulus^[0];
+ while Top<>0 do begin
+  inc(Bits);
+  Top:=Top shr 1;
+ end;
+ if (Bits<MinimumModulusBits) or (Bits>MaximumModulusBits) or
+    ((Modulus^[ModulusSize-1] and 1)=0) then begin
+  exit;
+ end;
+
+ fExponent:=0;
+ for Index:=0 to ExponentSize-1 do begin
+  fExponent:=(fExponent shl 8) or Exponent^[Index];
+ end;
+ if (fExponent<3) or ((fExponent and 1)=0) then begin
+  fExponent:=0;
+  exit;
+ end;
+
+ fModulusBits:=Bits;
+ fModulusSize:=ModulusSize;
+ fLimbs:=(ModulusSize+3) shr 2;
+ for Index:=0 to ModulusSize-1 do begin
+  Limb:=(ModulusSize-1-Index) shr 2;
+  Shift:=((ModulusSize-1-Index) and 3) shl 3;
+  fModulus[Limb]:=fModulus[Limb] or (TRNLUInt32(Modulus^[Index]) shl Shift);
+ end;
+
+ // n^-1 mod 2^32 by Newton's iteration, x = x*(2-n*x), which doubles the number of correct low bits
+ // each time. n is its own inverse modulo 8 because it is odd, so three bits are right to begin
+ // with, and four steps make 48.
+ Inverse:=fModulus[0];
+ for Index:=1 to 4 do begin
+  Inverse:=TRNLUInt32(Inverse*TRNLUInt32(TRNLUInt32(2)-TRNLUInt32(fModulus[0]*Inverse)));
+ end;
+ fInverse:=TRNLUInt32(0)-Inverse;
+
+ // R^2 mod n, by doubling one 2*32*limbs times and reducing after every step. Slow next to a
+ // division, but there is no division here to get wrong, and it runs once per key.
+ FillChar(Value,SizeOf(TLimbs),#0);
+ Value[0]:=1;
+ for Step:=1 to 64*fLimbs do begin
+  Carry:=0;
+  for Limb:=0 to fLimbs-1 do begin
+   NextCarry:=Value[Limb] shr 31;
+   Value[Limb]:=(Value[Limb] shl 1) or Carry;
+   Carry:=NextCarry;
+  end;
+  Borrow:=0;
+  for Limb:=0 to fLimbs-1 do begin
+   Sum:=(TRNLUInt64(Value[Limb])-TRNLUInt64(fModulus[Limb]))-TRNLUInt64(Borrow);
+   Difference[Limb]:=TRNLUInt32(Sum);
+   Borrow:=TRNLUInt32(Sum shr 63);
+  end;
+  if (Carry<>0) or (Borrow=0) then begin
+   Move(Difference,Value,fLimbs*SizeOf(TRNLUInt32));
+  end;
+ end;
+ fRSquared:=Value;
+
+ result:=true;
+
+end;
+
+function TRNLRSAPublicKey.PublicOperation(out aMessage;const aSignature;const aSignatureSize:TRNLSizeInt):boolean;
+var Signature,Montgomery,Accumulator,Temporary,One:TLimbs;
+    Index,Limb,Shift,Bit,TopBit:TRNLSizeInt;
+    Below:boolean;
+begin
+
+ result:=false;
+
+ if (fLimbs=0) or (aSignatureSize<>fModulusSize) then begin
+  exit;
+ end;
+
+ FillChar(Signature,SizeOf(TLimbs),#0);
+ for Index:=0 to fModulusSize-1 do begin
+  Limb:=(fModulusSize-1-Index) shr 2;
+  Shift:=((fModulusSize-1-Index) and 3) shl 3;
+  Signature[Limb]:=Signature[Limb] or (TRNLUInt32(PRNLUInt8Array(@aSignature)^[Index]) shl Shift);
+ end;
+
+ Below:=false;
+ for Limb:=fLimbs-1 downto 0 do begin
+  if Signature[Limb]<>fModulus[Limb] then begin
+   Below:=Signature[Limb]<fModulus[Limb];
+   break;
+  end;
+ end;
+ if not Below then begin
+  exit;
+ end;
+
+ // Left to right over the bits of e, starting below its top bit, which the accumulator already
+ // stands for
+ MontgomeryMultiply(Montgomery,Signature,fRSquared);
+ Accumulator:=Montgomery;
+ TopBit:=31;
+ while ((fExponent shr TopBit) and 1)=0 do begin
+  dec(TopBit);
+ end;
+ for Bit:=TopBit-1 downto 0 do begin
+  MontgomeryMultiply(Temporary,Accumulator,Accumulator);
+  Accumulator:=Temporary;
+  if ((fExponent shr Bit) and 1)<>0 then begin
+   MontgomeryMultiply(Temporary,Accumulator,Montgomery);
+   Accumulator:=Temporary;
+  end;
+ end;
+ FillChar(One,SizeOf(TLimbs),#0);
+ One[0]:=1;
+ MontgomeryMultiply(Temporary,Accumulator,One);
+
+ for Index:=0 to fModulusSize-1 do begin
+  Limb:=(fModulusSize-1-Index) shr 2;
+  Shift:=((fModulusSize-1-Index) and 3) shl 3;
+  PRNLUInt8Array(@aMessage)^[Index]:=TRNLUInt8(Temporary[Limb] shr Shift);
+ end;
+
+ result:=true;
+
+end;
+
+procedure TRNLRSAPublicKey.Clear;
+begin
+ FillChar(self,SizeOf(TRNLRSAPublicKey),#0);
+end;
+
+class function TRNLRSA.DigestSize(const aHash:TRNLRSAHash):TRNLSizeInt;
+begin
+ case aHash of
+  RNL_RSA_HASH_SHA256:begin
+   result:=SizeOf(TRNLSHA256Hash);
+  end;
+  RNL_RSA_HASH_SHA384:begin
+   result:=SizeOf(TRNLSHA384Hash);
+  end;
+  else begin
+   result:=SizeOf(TRNLSHA512Hash);
+  end;
+ end;
+end;
+
+class procedure TRNLRSA.Digest(const aHash:TRNLRSAHash;out aDigest;const aData;const aDataSize:TRNLSizeInt);
+begin
+ case aHash of
+  RNL_RSA_HASH_SHA256:begin
+   TRNLSHA256.Process(aDigest,aData,aDataSize);
+  end;
+  RNL_RSA_HASH_SHA384:begin
+   TRNLSHA384.Process(aDigest,aData,aDataSize);
+  end;
+  else begin
+   TRNLSHA512.Process(aDigest,aData,aDataSize);
+  end;
+ end;
+end;
+
+class function TRNLRSA.VerifyPKCS1v15(const aKey:TRNLRSAPublicKey;const aHash:TRNLRSAHash;
+                                      const aDigest;const aDigestSize:TRNLSizeInt;
+                                      const aSignature;const aSignatureSize:TRNLSizeInt):boolean;
+// The DER of DigestInfo in front of the digest, RFC 8017 section 9.2 note 1. With the NULL parameters:
+// the form without them is a different encoding, and this is an encoding comparison.
+const DigestInfoSHA256:array[0..18] of TRNLUInt8=
+       (
+        $30,$31,$30,$0d,$06,$09,$60,$86,$48,$01,$65,$03,$04,$02,$01,$05,$00,$04,$20
+       );
+      DigestInfoSHA384:array[0..18] of TRNLUInt8=
+       (
+        $30,$41,$30,$0d,$06,$09,$60,$86,$48,$01,$65,$03,$04,$02,$02,$05,$00,$04,$30
+       );
+      DigestInfoSHA512:array[0..18] of TRNLUInt8=
+       (
+        $30,$51,$30,$0d,$06,$09,$60,$86,$48,$01,$65,$03,$04,$02,$03,$05,$00,$04,$40
+       );
+var Expected,Opened:array[0..TRNLRSAPublicKey.MaximumModulusSize-1] of TRNLUInt8;
+    Prefix:PRNLUInt8Array;
+    Size,PaddingSize:TRNLSizeInt;
+begin
+
+ result:=false;
+
+ if aDigestSize<>DigestSize(aHash) then begin
+  exit;
+ end;
+ case aHash of
+  RNL_RSA_HASH_SHA256:begin
+   Prefix:=@DigestInfoSHA256;
+  end;
+  RNL_RSA_HASH_SHA384:begin
+   Prefix:=@DigestInfoSHA384;
+  end;
+  else begin
+   Prefix:=@DigestInfoSHA512;
+  end;
+ end;
+
+ // EM = 00 01 ff..ff 00 DigestInfo digest, with at least eight bytes of ff, section 9.2 step 3
+ Size:=aKey.ModulusSize;
+ PaddingSize:=Size-3-SizeOf(DigestInfoSHA256)-aDigestSize;
+ if PaddingSize<8 then begin
+  exit;
+ end;
+ Expected[0]:=$00;
+ Expected[1]:=$01;
+ FillChar(Expected[2],PaddingSize,#$ff);
+ Expected[2+PaddingSize]:=$00;
+ Move(Prefix^[0],Expected[3+PaddingSize],SizeOf(DigestInfoSHA256));
+ Move(aDigest,Expected[3+PaddingSize+SizeOf(DigestInfoSHA256)],aDigestSize);
+
+ if aKey.PublicOperation(Opened,aSignature,aSignatureSize) then begin
+  result:=TRNLMemory.SecureIsEqual(Opened,Expected,Size);
+ end;
+
+end;
+
+class function TRNLRSA.VerifyPSS(const aKey:TRNLRSAPublicKey;const aHash:TRNLRSAHash;
+                                 const aDigest;const aDigestSize:TRNLSizeInt;
+                                 const aSaltSize:TRNLSizeInt;
+                                 const aSignature;const aSignatureSize:TRNLSizeInt):boolean;
+var Opened,DataBlock:array[0..TRNLRSAPublicKey.MaximumModulusSize-1] of TRNLUInt8;
+    Input:array[0..(8+MaximumDigestSize+TRNLRSAPublicKey.MaximumModulusSize)-1] of TRNLUInt8;
+    Seed:array[0..MaximumDigestSize+3] of TRNLUInt8;
+    Block,Computed:array[0..MaximumDigestSize-1] of TRNLUInt8;
+    Encoded:PRNLUInt8Array;
+    HashSize,EncodedBits,EncodedSize,DataBlockSize,TopBits,PaddingSize,Offset,Chunk,Index:TRNLSizeInt;
+    Counter:TRNLUInt32;
+begin
+
+ result:=false;
+
+ HashSize:=DigestSize(aHash);
+ if (aDigestSize<>HashSize) or (aSaltSize<0) then begin
+  exit;
+ end;
+ if not aKey.PublicOperation(Opened,aSignature,aSignatureSize) then begin
+  exit;
+ end;
+
+ // emBits = modBits-1, so that the encoding is always below the modulus. When modBits-1 is a
+ // multiple of eight the encoding has one byte less than the modulus, and the byte the public
+ // operation produced in front of it has to be zero. That is the case of a 2049 bit key, and the
+ // one a verifier written for multiples of eight reads off by one.
+ EncodedBits:=aKey.ModulusBits-1;
+ EncodedSize:=(EncodedBits+7) shr 3;
+ if EncodedSize<aKey.ModulusSize then begin
+  if Opened[0]<>0 then begin
+   exit;
+  end;
+  Encoded:=@Opened[1];
+ end else begin
+  Encoded:=@Opened[0];
+ end;
+
+ // Section 9.1.2 steps 3 and 4
+ if (EncodedSize<(HashSize+aSaltSize+2)) or (Encoded^[EncodedSize-1]<>$bc) then begin
+  exit;
+ end;
+
+ // Step 6: the bits above emBits have to be zero in what arrived, before any unmasking
+ DataBlockSize:=EncodedSize-HashSize-1;
+ TopBits:=(8*EncodedSize)-EncodedBits;
+ if (Encoded^[0] and TRNLUInt8(TRNLUInt32($ff) shl (8-TopBits)))<>0 then begin
+  exit;
+ end;
+
+ // Steps 7 and 8: dbMask = MGF1(H, emLen-hLen-1), RFC 8017 appendix B.2.1, the counter big endian
+ Counter:=0;
+ Offset:=0;
+ while Offset<DataBlockSize do begin
+  Move(Encoded^[DataBlockSize],Seed[0],HashSize);
+  TRNLMemoryAccess.StoreBigEndianUInt32(Seed[HashSize],Counter);
+  Digest(aHash,Block,Seed,HashSize+4);
+  Chunk:=DataBlockSize-Offset;
+  if Chunk>HashSize then begin
+   Chunk:=HashSize;
+  end;
+  for Index:=0 to Chunk-1 do begin
+   DataBlock[Offset+Index]:=Encoded^[Offset+Index] xor Block[Index];
+  end;
+  inc(Offset,Chunk);
+  inc(Counter);
+ end;
+
+ // Step 9, then step 10: DB = PS | 01 | salt, PS all zero, the salt exactly as long as asked for
+ DataBlock[0]:=DataBlock[0] and TRNLUInt8($ff shr TopBits);
+ PaddingSize:=EncodedSize-HashSize-aSaltSize-2;
+ for Index:=0 to PaddingSize-1 do begin
+  if DataBlock[Index]<>0 then begin
+   exit;
+  end;
+ end;
+ if DataBlock[PaddingSize]<>$01 then begin
+  exit;
+ end;
+
+ // Steps 12 to 14: H' = Hash(00*8 | mHash | salt), compared with H
+ FillChar(Input[0],8,#0);
+ Move(aDigest,Input[8],HashSize);
+ if aSaltSize>0 then begin
+  Move(DataBlock[DataBlockSize-aSaltSize],Input[8+HashSize],aSaltSize);
+ end;
+ Digest(aHash,Computed,Input,8+HashSize+aSaltSize);
+ result:=TRNLMemory.SecureIsEqual(Computed,Encoded^[DataBlockSize],HashSize);
+
+end;
+
 procedure TRNLASN1Reader.Initialize(const aData;const aDataSize:TRNLSizeUInt);
 begin
  fData:=PRNLUInt8Array(TRNLPointer(@aData));
@@ -22521,6 +25280,14 @@ const RNLX509OIDECPublicKey:array[0..6] of TRNLUInt8=
        ($2a,$86,$48,$ce,$3d,$04,$03,$02);                 // 1.2.840.10045.4.3.2
       RNLX509OIDECDSAWithSHA384:array[0..7] of TRNLUInt8=
        ($2a,$86,$48,$ce,$3d,$04,$03,$03);                 // 1.2.840.10045.4.3.3
+      RNLX509OIDRSAEncryption:array[0..8] of TRNLUInt8=
+       ($2a,$86,$48,$86,$f7,$0d,$01,$01,$01);             // 1.2.840.113549.1.1.1
+      RNLX509OIDSHA256WithRSAEncryption:array[0..8] of TRNLUInt8=
+       ($2a,$86,$48,$86,$f7,$0d,$01,$01,$0b);             // 1.2.840.113549.1.1.11
+      RNLX509OIDSHA384WithRSAEncryption:array[0..8] of TRNLUInt8=
+       ($2a,$86,$48,$86,$f7,$0d,$01,$01,$0c);             // 1.2.840.113549.1.1.12
+      RNLX509OIDSHA512WithRSAEncryption:array[0..8] of TRNLUInt8=
+       ($2a,$86,$48,$86,$f7,$0d,$01,$01,$0d);             // 1.2.840.113549.1.1.13
       RNLX509OIDKeyUsage:array[0..2] of TRNLUInt8=
        ($55,$1d,$0f);                                     // 2.5.29.15
       RNLX509OIDSubjectAltName:array[0..2] of TRNLUInt8=
@@ -22535,15 +25302,23 @@ const RNLX509OIDECPublicKey:array[0..6] of TRNLUInt8=
 class function TRNLX509Certificate.ReadPublicKeyInfo(const aData;const aDataSize:TRNLSizeInt;
                                                      out aCurve:TRNLX509PublicKeyCurve;
                                                      out aPublicKey;
-                                                     out aPublicKeySize:TRNLSizeInt):boolean;
-var Reader,Contents,Algorithm:TRNLASN1Reader;
-    Data:PRNLUInt8Array;
-    Size:TRNLSizeInt;
+                                                     out aPublicKeySize:TRNLSizeInt;
+                                                     out aRSAModulus:PRNLUInt8Array;
+                                                     out aRSAModulusSize:TRNLSizeInt;
+                                                     out aRSAExponent:PRNLUInt8Array;
+                                                     out aRSAExponentSize:TRNLSizeInt):boolean;
+var Reader,Contents,Algorithm,Parameters,KeyReader,Key:TRNLASN1Reader;
+    Data,AlgorithmIdentifier:PRNLUInt8Array;
+    Size,AlgorithmIdentifierSize:TRNLSizeInt;
 begin
 
  result:=false;
  aCurve:=RNL_X509_PUBLIC_KEY_CURVE_UNSUPPORTED;
  aPublicKeySize:=0;
+ aRSAModulus:=nil;
+ aRSAModulusSize:=0;
+ aRSAExponent:=nil;
+ aRSAExponentSize:=0;
 
  if aDataSize<=0 then begin
   exit;
@@ -22559,10 +25334,55 @@ begin
   exit;
  end;
 
- if not Contents.Read(TRNLASN1Reader.TAG_SEQUENCE,Algorithm) then begin
+ // Read once and compared twice: reading an identifier consumes it whether or not it matches
+ if not (Contents.Read(TRNLASN1Reader.TAG_SEQUENCE,Algorithm) and
+         Algorithm.ReadObjectIdentifier(AlgorithmIdentifier,AlgorithmIdentifierSize)) then begin
   exit;
  end;
- if not Algorithm.ObjectIdentifierIs(RNLX509OIDECPublicKey,SizeOf(RNLX509OIDECPublicKey)) then begin
+
+ if (AlgorithmIdentifierSize=TRNLSizeInt(SizeOf(RNLX509OIDRSAEncryption))) and
+    TRNLMemory.SecureIsEqual(AlgorithmIdentifier^[0],RNLX509OIDRSAEncryption,AlgorithmIdentifierSize) then begin
+  // RFC 3279 section 2.3.1: the parameters are NULL, and present. The key is a DER RSAPublicKey
+  // inside the BIT STRING, SEQUENCE { modulus INTEGER, publicExponent INTEGER }, and nothing else.
+  if not (Algorithm.Read(TRNLASN1Reader.TAG_NULL,Parameters) and Parameters.AtEnd and
+          Algorithm.AtEnd) then begin
+   exit;
+  end;
+  if not Contents.ReadBitString(Data,Size) then begin
+   exit;
+  end;
+  if not Contents.AtEnd then begin
+   exit;
+  end;
+  KeyReader.Initialize(Data^[0],Size);
+  if not (KeyReader.Read(TRNLASN1Reader.TAG_SEQUENCE,Key) and KeyReader.AtEnd) then begin
+   exit;
+  end;
+  if not (Key.ReadIntegerBytes(aRSAModulus,aRSAModulusSize) and
+          Key.ReadIntegerBytes(aRSAExponent,aRSAExponentSize) and
+          Key.AtEnd) then begin
+   aRSAModulus:=nil;
+   aRSAModulusSize:=0;
+   aRSAExponent:=nil;
+   aRSAExponentSize:=0;
+   exit;
+  end;
+  // Both are positive, so neither may have its top bit set. Whether the numbers make a usable key -
+  // odd, wide enough, a sane exponent - is decided where the key is used, because finding out
+  // costs a computation per key and most certificates read are never used to verify anything.
+  if ((aRSAModulus^[0] and $80)<>0) or ((aRSAExponent^[0] and $80)<>0) then begin
+   aRSAModulus:=nil;
+   aRSAModulusSize:=0;
+   aRSAExponent:=nil;
+   aRSAExponentSize:=0;
+   exit;
+  end;
+  result:=true;
+  exit;
+ end;
+
+ if not ((AlgorithmIdentifierSize=TRNLSizeInt(SizeOf(RNLX509OIDECPublicKey))) and
+         TRNLMemory.SecureIsEqual(AlgorithmIdentifier^[0],RNLX509OIDECPublicKey,AlgorithmIdentifierSize)) then begin
   exit;
  end;
  // The named curve travels as the parameters of the algorithm, and an EC key without one is a key
@@ -22602,10 +25422,16 @@ begin
 
 end;
 
+function TRNLX509Certificate.HasRSAPublicKey:boolean;
+begin
+ result:=assigned(RSAModulus) and (RSAModulusSize>0) and assigned(RSAExponent) and (RSAExponentSize>0);
+end;
+
 function TRNLX509Certificate.ParsePublicKeyInfo(const aData;const aDataSize:TRNLSizeInt):boolean;
 begin
  FillChar(self,SizeOf(TRNLX509Certificate),#0);
- result:=ReadPublicKeyInfo(aData,aDataSize,PublicKeyCurve,PublicKey[0],PublicKeySize);
+ result:=ReadPublicKeyInfo(aData,aDataSize,PublicKeyCurve,PublicKey[0],PublicKeySize,
+                           RSAModulus,RSAModulusSize,RSAExponent,RSAExponentSize);
  if not result then begin
   FillChar(self,SizeOf(TRNLX509Certificate),#0);
  end;
@@ -22617,15 +25443,21 @@ var Outer,Certificate,TBS,Contents,Inner,Extensions,Extension:TRNLASN1Reader;
     OIDSize:TRNLSizeInt;
     Tag:TRNLUInt8;
 
- // AlgorithmIdentifier, of which only the identifier matters here
+ // AlgorithmIdentifier: which of the algorithms this code knows it is, and its whole encoding, which
+ // is what the two copies in a certificate are compared by
  function ReadSignatureAlgorithm(var aReader:TRNLASN1Reader;
-                                 out aAlgorithm:TRNLX509SignatureAlgorithm):boolean;
- var Sequence:TRNLASN1Reader;
+                                 out aAlgorithm:TRNLX509SignatureAlgorithm;
+                                 out aEncoding:PRNLUInt8Array;
+                                 out aEncodingSize:TRNLSizeInt):boolean;
+ var Sequence,Parameters:TRNLASN1Reader;
      Data:PRNLUInt8Array;
      Size:TRNLSizeInt;
  begin
   aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_UNSUPPORTED;
+  aEncoding:=nil;
+  aEncodingSize:=0;
   result:=aReader.Read(TRNLASN1Reader.TAG_SEQUENCE,Sequence) and
+          aReader.LastElement(aEncoding,aEncodingSize) and
           Sequence.ReadObjectIdentifier(Data,Size);
   if not result then begin
    exit;
@@ -22636,9 +25468,30 @@ var Outer,Certificate,TBS,Contents,Inner,Extensions,Extension:TRNLASN1Reader;
   end else if (Size=TRNLSizeInt(SizeOf(RNLX509OIDECDSAWithSHA384))) and
               TRNLMemory.SecureIsEqual(Data^[0],RNLX509OIDECDSAWithSHA384,Size) then begin
    aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA384;
+  end else if (Size=TRNLSizeInt(SizeOf(RNLX509OIDSHA256WithRSAEncryption))) and
+              TRNLMemory.SecureIsEqual(Data^[0],RNLX509OIDSHA256WithRSAEncryption,Size) then begin
+   aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256;
+  end else if (Size=TRNLSizeInt(SizeOf(RNLX509OIDSHA384WithRSAEncryption))) and
+              TRNLMemory.SecureIsEqual(Data^[0],RNLX509OIDSHA384WithRSAEncryption,Size) then begin
+   aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384;
+  end else if (Size=TRNLSizeInt(SizeOf(RNLX509OIDSHA512WithRSAEncryption))) and
+              TRNLMemory.SecureIsEqual(Data^[0],RNLX509OIDSHA512WithRSAEncryption,Size) then begin
+   aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512;
   end;
-  // The parameters, if any, are not read: for ECDSA they are absent, and for anything else this
-  // client does not speak the algorithm anyway
+  // For the RSA ones RFC 4055 section 5 says NULL, and absent parameters are what a few old
+  // issuers wrote instead; both are taken, anything else is not. For ECDSA the parameters are
+  // absent and are not read, and for anything else this client does not speak the algorithm anyway.
+  if aAlgorithm in [RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256,
+                    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384,
+                    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512] then begin
+   if not Sequence.AtEnd then begin
+    if not (Sequence.Read(TRNLASN1Reader.TAG_NULL,Parameters) and Parameters.AtEnd and
+            Sequence.AtEnd) then begin
+     aAlgorithm:=RNL_X509_SIGNATURE_ALGORITHM_UNSUPPORTED;
+     result:=false;
+    end;
+   end;
+  end;
  end;
 
  function ReadExtensions:boolean;
@@ -22765,8 +25618,8 @@ var Outer,Certificate,TBS,Contents,Inner,Extensions,Extension:TRNLASN1Reader;
  end;
 
 var TBSAlgorithm:TRNLX509SignatureAlgorithm;
-    Data:PRNLUInt8Array;
-    Size:TRNLSizeInt;
+    Data,OuterAlgorithm,InnerAlgorithm:PRNLUInt8Array;
+    Size,OuterAlgorithmSize,InnerAlgorithmSize:TRNLSizeInt;
 begin
 
  result:=false;
@@ -22792,26 +25645,46 @@ begin
   exit;
  end;
 
- if not ReadSignatureAlgorithm(Certificate,SignatureAlgorithm) then begin
+ if not ReadSignatureAlgorithm(Certificate,SignatureAlgorithm,OuterAlgorithm,OuterAlgorithmSize) then begin
   exit;
  end;
- if SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA256 then begin
-  SignatureElementSize:=TRNLP256.ElementSize;
- end else if SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA384 then begin
-  // The digest says SHA-384, the curve of the issuer's key says how wide r and s are, and the two
-  // are not the same question. P-384 is the wider of the two this code knows, so it is what the
-  // components are read into; a narrower pair simply arrives with leading zeros.
+ if (SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA256) or
+    (SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_ECDSA_SHA384) then begin
+  // The digest says SHA-256 or SHA-384, the curve of the issuer's key says how wide r and s are, and
+  // the two are not the same question. P-384 is the wider of the two this code knows, so it is what
+  // the components are read into for either digest; a narrower pair simply arrives with leading
+  // zeros, and VerifySignature cuts it to the issuer's width. Reading SHA-256 at the width of P-256
+  // refused every P-384 key which signs with SHA-256 - which is what OpenSSL does by default, and
+  // what a self signed P-384 certificate looked like the first time a real server presented one.
   SignatureElementSize:=TRNLP384.ElementSize;
+ end else if SignatureAlgorithm in [RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256,
+                                    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384,
+                                    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512] then begin
+  // An RSA signature is a number as wide as the issuer's modulus and is kept as it came
+  SignatureElementSize:=0;
  end else begin
-  exit;
+  // An algorithm this code cannot verify with - sha1WithRSAEncryption, ecdsa-with-SHA512. The
+  // certificate is read all the same, because a root is trusted for being in the store and never for
+  // its own signature, and three of the 113 roots of this machine's store sign themselves with SHA-1
+  // while their RSA keys sign perfectly current certificates. Whatever such a certificate signs can
+  // still be checked; its own signature cannot, and VerifySignature says no to it.
+  SignatureElementSize:=0;
  end;
 
  if not Certificate.ReadBitString(Data,Size) then begin
   exit;
  end;
- if not TRNLX509.DecodeSignature(Data^[0],Size,SignatureElementSize,
-                                 SignatureR,SignatureS) then begin
-  exit;
+ if SignatureElementSize>0 then begin
+  if not TRNLX509.DecodeSignature(Data^[0],Size,SignatureElementSize,
+                                  SignatureR,SignatureS) then begin
+   exit;
+  end;
+ end else if SignatureAlgorithm<>RNL_X509_SIGNATURE_ALGORITHM_UNSUPPORTED then begin
+  if Size<1 then begin
+   exit;
+  end;
+  RSASignature:=Data;
+  RSASignatureSize:=Size;
  end;
  if not Certificate.AtEnd then begin
   exit;
@@ -22840,10 +25713,15 @@ begin
 
  // The algorithm named inside has to be the one named outside, or a signature could be verified
  // under one algorithm while claiming another
- if not ReadSignatureAlgorithm(TBS,TBSAlgorithm) then begin
+ if not ReadSignatureAlgorithm(TBS,TBSAlgorithm,InnerAlgorithm,InnerAlgorithmSize) then begin
   exit;
  end;
- if TBSAlgorithm<>SignatureAlgorithm then begin
+ // RFC 5280 section 4.1.1.2: the same algorithm identifier, so the same bytes. Compared as bytes and
+ // not by what they mean here, because two algorithms this code does not know both read as
+ // unsupported and would otherwise pass for one another.
+ if (TBSAlgorithm<>SignatureAlgorithm) or
+    (InnerAlgorithmSize<>OuterAlgorithmSize) or
+    not TRNLMemory.SecureIsEqual(InnerAlgorithm^[0],OuterAlgorithm^[0],OuterAlgorithmSize) then begin
   exit;
  end;
 
@@ -22878,7 +25756,8 @@ begin
  if not TBS.LastElement(Data,Size) then begin
   exit;
  end;
- if not ReadPublicKeyInfo(Data^[0],Size,PublicKeyCurve,PublicKey[0],PublicKeySize) then begin
+ if not ReadPublicKeyInfo(Data^[0],Size,PublicKeyCurve,PublicKey[0],PublicKeySize,
+                          RSAModulus,RSAModulusSize,RSAExponent,RSAExponentSize) then begin
   exit;
  end;
 
@@ -22962,12 +25841,56 @@ end;
 
 class function TRNLX509.VerifySignature(const aCertificate,aIssuer:TRNLX509Certificate):boolean;
 var Digest:TRNLSHA384Hash;
+    RSADigest:TRNLSHA512Hash;
+    RSAHash:TRNLRSAHash;
+    RSAKey:TRNLRSAPublicKey;
     DigestSize,IssuerElementSize,Offset,Index:TRNLSizeInt;
 begin
 
  result:=false;
 
  if (aCertificate.TBSCertificateSize<1) or not assigned(aCertificate.TBSCertificate) then begin
+  exit;
+ end;
+
+ // RSA first, because nothing about it shares the shape of the ECDSA path below: the key is a
+ // modulus rather than a point, and the signature a number rather than a pair
+ if aCertificate.SignatureAlgorithm in [RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256,
+                                        RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384,
+                                        RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512] then begin
+  if (not aIssuer.HasRSAPublicKey) or (aCertificate.RSASignatureSize<1) then begin
+   exit;
+  end;
+  if not RSAKey.Initialize(aIssuer.RSAModulus^[0],aIssuer.RSAModulusSize,
+                           aIssuer.RSAExponent^[0],aIssuer.RSAExponentSize) then begin
+   exit;
+  end;
+  try
+   if RSAKey.ModulusBits<MinimumRSAModulusBits then begin
+    exit;
+   end;
+   case aCertificate.SignatureAlgorithm of
+    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA256:begin
+     RSAHash:=RNL_RSA_HASH_SHA256;
+     TRNLSHA256.Process(RSADigest,aCertificate.TBSCertificate^[0],aCertificate.TBSCertificateSize);
+     DigestSize:=SizeOf(TRNLSHA256Hash);
+    end;
+    RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384:begin
+     RSAHash:=RNL_RSA_HASH_SHA384;
+     TRNLSHA384.Process(RSADigest,aCertificate.TBSCertificate^[0],aCertificate.TBSCertificateSize);
+     DigestSize:=SizeOf(TRNLSHA384Hash);
+    end;
+    else begin
+     RSAHash:=RNL_RSA_HASH_SHA512;
+     TRNLSHA512.Process(RSADigest,aCertificate.TBSCertificate^[0],aCertificate.TBSCertificateSize);
+     DigestSize:=SizeOf(TRNLSHA512Hash);
+    end;
+   end;
+   result:=TRNLRSA.VerifyPKCS1v15(RSAKey,RSAHash,RSADigest,DigestSize,
+                                  aCertificate.RSASignature^[0],aCertificate.RSASignatureSize);
+  finally
+   RSAKey.Clear;
+  end;
   exit;
  end;
 
@@ -23034,14 +25957,13 @@ begin
 end;
 
 class function TRNLX509.VerifyChain(const aChain:TChainEntries;const aChainLength:TRNLSizeInt;
-                                    const aTrustedRoots:TChainEntries;const aCountTrustedRoots:TRNLSizeInt;
+                                    const aTrustedRoots:array of TRNLX509ChainEntry;const aCountTrustedRoots:TRNLSizeInt;
                                     const aHostName:TRNLRawByteString;
                                     const aNowSecondsSinceUnixEpoch:TRNLInt64;
                                     out aLeaf:TRNLX509Certificate):TRNLX509Verdict;
 var Parsed:array[0..MaximumChainLength-1] of TRNLX509Certificate;
     Root:TRNLX509Certificate;
     Index,RootIndex,ChainLength:TRNLSizeInt;
-    Found:boolean;
 
  // What a certificate authority has to be before anything below it counts for something.
  // aIntermediatesBelow is how many non self issued certificates sit under it in this path, which is
@@ -23093,17 +26015,9 @@ begin
   exit;
  end;
 
- // Read from the leaf upwards, and the path is however far that gets. What will not parse beyond
- // that is surplus and is left where it lies rather than held against the sender: a real chain
- // routinely ends with a cross signed root whose own signature is RSA, which this code cannot check
- // and has no reason to - the root above it is trusted on its own account, not on that signature.
- // Measured against nc-workhorse.rosseaux.com on 2026-08-03, whose fourth certificate is exactly
- // that. RFC 5280 section 6.1 ends path validation at a trust anchor, and everything past it is
- // extra.
- //
- // This can only make the accepted path shorter, never longer: every link in what is left is
- // checked exactly as it was before, and a path which needs one of the dropped entries no longer
- // reaches a trusted root at all.
+ // Read from the leaf upwards, and the chain is however far that gets. What will not parse beyond
+ // that is left where it lies rather than held against the sender: the path below has to end at a
+ // trust anchor anyway, and an entry which cannot be read cannot be one.
  ChainLength:=0;
  while ChainLength<aChainLength do begin
   if not Parsed[ChainLength].Parse(aChain[ChainLength].Data^[0],aChain[ChainLength].Size) then begin
@@ -23117,16 +26031,13 @@ begin
   exit;
  end;
 
- // Every certificate in the path has to be valid now, the leaf as much as the authorities above it
- for Index:=0 to ChainLength-1 do begin
-  result:=StillValid(Parsed[Index]);
-  if result<>RNL_X509_VERDICT_ACCEPTED then begin
-   exit;
-  end;
+ // The leaf on its own: valid now, and issued for server authentication of this name. An extended
+ // key usage which is present and does not name server authentication is a certificate issued for
+ // something else.
+ result:=StillValid(Parsed[0]);
+ if result<>RNL_X509_VERDICT_ACCEPTED then begin
+  exit;
  end;
-
- // The leaf, and what it is for. An extended key usage which is present and does not name server
- // authentication is a certificate issued for something else.
  if Parsed[0].HasExtendedKeyUsage and not Parsed[0].AllowsServerAuthentication then begin
   result:=RNL_X509_VERDICT_NOT_A_SERVER_CERTIFICATE;
   exit;
@@ -23136,72 +26047,74 @@ begin
   exit;
  end;
 
- // Link the path up, from the leaf towards the root
- for Index:=0 to ChainLength-2 do begin
-  if not IsIssuedBy(Parsed[Index],Parsed[Index+1]) then begin
-   result:=RNL_X509_VERDICT_ISSUER_MISMATCH;
-   exit;
-  end;
-  // The authority is at Index+1, so the certificates between it and the leaf are the ones from 1 to
-  // Index, which is Index of them
-  result:=AuthorityIsUsable(Parsed[Index+1],Index);
-  if result<>RNL_X509_VERDICT_ACCEPTED then begin
-   exit;
-  end;
-  if not VerifySignature(Parsed[Index],Parsed[Index+1]) then begin
-   result:=RNL_X509_VERDICT_BAD_SIGNATURE;
-   exit;
-  end;
- end;
+ // Then upwards one link at a time, and the path ends at the first certificate a trusted root stands
+ // for - either because it is that root byte for byte, or because that root signed it. RFC 5280
+ // section 6.1 ends path validation at a trust anchor, and whatever the server sent beyond it is
+ // not part of the path: neither its validity nor its signature is looked at.
+ //
+ // That is not leniency, it is what real chains require. huggingface.co, measured 2026-11-27, sends
+ // its leaf, Amazon RSA 2048 M01, and then Amazon Root CA 1 cross signed by Starfield Services Root
+ // G2. A store with the self signed Amazon Root CA 1 in it anchors the path at the intermediate; going
+ // on to the cross signed copy would demand Starfield as well, and Let's Encrypt's long chain would
+ // have demanded a root which expired in 2021. Every link which is part of the path is checked
+ // exactly as before, so this can only end a path earlier, never make a broken one whole.
+ for Index:=0 to ChainLength-1 do begin
 
- // And anchor the top of it. Either the last entry is itself one of the trusted roots, byte for
- // byte, or a trusted root signed it.
- Found:=false;
- for RootIndex:=0 to aCountTrustedRoots-1 do begin
-  if (aTrustedRoots[RootIndex].Size=aChain[ChainLength-1].Size) and
-     TRNLMemory.SecureIsEqual(aTrustedRoots[RootIndex].Data^[0],
-                              aChain[ChainLength-1].Data^[0],
-                              aTrustedRoots[RootIndex].Size) then begin
-   Found:=true;
-   break;
-  end;
- end;
-
- if Found then begin
-  // A root which is in the store is trusted because it is in the store, and its own signature says
-  // nothing - it signed itself. What still has to hold is that it is allowed to have signed what is
-  // under it.
-  if ChainLength>1 then begin
-   result:=AuthorityIsUsable(Parsed[ChainLength-1],ChainLength-2);
+  if Index>0 then begin
+   if not IsIssuedBy(Parsed[Index-1],Parsed[Index]) then begin
+    result:=RNL_X509_VERDICT_ISSUER_MISMATCH;
+    exit;
+   end;
+   // The authority is at Index, so the certificates between it and the leaf are the ones from 1 to
+   // Index-1, which is Index-1 of them
+   result:=AuthorityIsUsable(Parsed[Index],Index-1);
    if result<>RNL_X509_VERDICT_ACCEPTED then begin
     exit;
    end;
+   result:=StillValid(Parsed[Index]);
+   if result<>RNL_X509_VERDICT_ACCEPTED then begin
+    exit;
+   end;
+   if not VerifySignature(Parsed[Index-1],Parsed[Index]) then begin
+    result:=RNL_X509_VERDICT_BAD_SIGNATURE;
+    exit;
+   end;
   end;
-  aLeaf:=Parsed[0];
-  result:=RNL_X509_VERDICT_ACCEPTED;
-  exit;
- end;
 
- for RootIndex:=0 to aCountTrustedRoots-1 do begin
-  if not Root.Parse(aTrustedRoots[RootIndex].Data^[0],aTrustedRoots[RootIndex].Size) then begin
-   continue;
+  // A root which is in the store is trusted because it is in the store, and its own signature says
+  // nothing - it signed itself. That it may have signed what is under it was checked with the link.
+  for RootIndex:=0 to aCountTrustedRoots-1 do begin
+   if (aTrustedRoots[RootIndex].Size=aChain[Index].Size) and
+      TRNLMemory.SecureIsEqual(aTrustedRoots[RootIndex].Data^[0],
+                               aChain[Index].Data^[0],
+                               aTrustedRoots[RootIndex].Size) then begin
+    aLeaf:=Parsed[0];
+    result:=RNL_X509_VERDICT_ACCEPTED;
+    exit;
+   end;
   end;
-  if not IsIssuedBy(Parsed[ChainLength-1],Root) then begin
-   continue;
+
+  for RootIndex:=0 to aCountTrustedRoots-1 do begin
+   if not Root.Parse(aTrustedRoots[RootIndex].Data^[0],aTrustedRoots[RootIndex].Size) then begin
+    continue;
+   end;
+   if not IsIssuedBy(Parsed[Index],Root) then begin
+    continue;
+   end;
+   // The root sits one above this entry, so everything from 1 to Index is between it and the leaf
+   if AuthorityIsUsable(Root,Index)<>RNL_X509_VERDICT_ACCEPTED then begin
+    continue;
+   end;
+   if StillValid(Root)<>RNL_X509_VERDICT_ACCEPTED then begin
+    continue;
+   end;
+   if VerifySignature(Parsed[Index],Root) then begin
+    aLeaf:=Parsed[0];
+    result:=RNL_X509_VERDICT_ACCEPTED;
+    exit;
+   end;
   end;
-  // The root sits one above the last entry, so everything from 1 to ChainLength-1 is between it
-  // and the leaf
-  if AuthorityIsUsable(Root,ChainLength-1)<>RNL_X509_VERDICT_ACCEPTED then begin
-   continue;
-  end;
-  if StillValid(Root)<>RNL_X509_VERDICT_ACCEPTED then begin
-   continue;
-  end;
-  if VerifySignature(Parsed[ChainLength-1],Root) then begin
-   aLeaf:=Parsed[0];
-   result:=RNL_X509_VERDICT_ACCEPTED;
-   exit;
-  end;
+
  end;
 
  result:=RNL_X509_VERDICT_UNTRUSTED_ROOT;
@@ -23219,13 +26132,282 @@ begin
  HostName:=aHostName;
  TrustedRoots:=aTrustedRoots;
  CountTrustedRoots:=aCountTrustedRoots;
+ TrustStore:=nil;
  NowSecondsSinceUnixEpoch:=aNowSecondsSinceUnixEpoch;
 end;
+
+procedure TRNLDTLSVerification.InitializeChain(const aHostName:TRNLRawByteString;
+                                               const aTrustStore:TRNLX509TrustStore;
+                                               const aNowSecondsSinceUnixEpoch:TRNLInt64);
+begin
+ FillChar(Fingerprints,SizeOf(Fingerprints),#0);
+ CountFingerprints:=0;
+ Mode:=RNL_DTLS_VERIFICATION_CHAIN;
+ HostName:=aHostName;
+ FillChar(TrustedRoots,SizeOf(TRNLX509.TChainEntries),#0);
+ CountTrustedRoots:=0;
+ TrustStore:=aTrustStore;
+ NowSecondsSinceUnixEpoch:=aNowSecondsSinceUnixEpoch;
+end;
+
+{$if defined(Windows)}
+// crypt32, loaded when it is first needed rather than linked: RNL should not make every program which
+// uses it depend on a DLL for the sake of the one function which reads root certificates.
+type PRNLWindowsCertificateContext=^TRNLWindowsCertificateContext;
+     TRNLWindowsCertificateContext=record
+      dwCertEncodingType:TRNLUInt32;
+      pbCertEncoded:PRNLUInt8Array;
+      cbCertEncoded:TRNLUInt32;
+      pCertInfo:TRNLPointer;
+      hCertStore:TRNLPointer;
+     end;
+     TRNLWindowsCertOpenSystemStoreW=function(hProv:TRNLPtrUInt;szSubsystemProtocol:PWideChar):TRNLPointer; stdcall;
+     TRNLWindowsCertEnumCertificatesInStore=function(hCertStore:TRNLPointer;pPrevCertContext:PRNLWindowsCertificateContext):PRNLWindowsCertificateContext; stdcall;
+     TRNLWindowsCertCloseStore=function(hCertStore:TRNLPointer;dwFlags:TRNLUInt32):LongBool; stdcall;
+{$ifend}
+
+constructor TRNLX509TrustStore.Create;
+begin
+ inherited Create;
+ fCertificates:=nil;
+ fEntries:=nil;
+ fCount:=0;
+end;
+
+destructor TRNLX509TrustStore.Destroy;
+begin
+ Clear;
+ inherited Destroy;
+end;
+
+procedure TRNLX509TrustStore.Clear;
+begin
+ fCertificates:=nil;
+ fEntries:=nil;
+ fCount:=0;
+end;
+
+function TRNLX509TrustStore.GetEntry(const aIndex:TRNLSizeInt):TRNLX509ChainEntry;
+begin
+ result:=fEntries[aIndex];
+end;
+
+function TRNLX509TrustStore.Add(const aData;const aDataSize:TRNLSizeInt):boolean;
+var Certificate:TRNLX509Certificate;
+    Index:TRNLSizeInt;
+begin
+ result:=false;
+ if (aDataSize<1) or not Certificate.Parse(aData,aDataSize) then begin
+  exit;
+ end;
+ for Index:=0 to fCount-1 do begin
+  if (fEntries[Index].Size=aDataSize) and
+     TRNLMemory.SecureIsEqual(fEntries[Index].Data^[0],aData,aDataSize) then begin
+   exit;
+  end;
+ end;
+ if fCount>=length(fCertificates) then begin
+  SetLength(fCertificates,(fCount*2)+16);
+  SetLength(fEntries,length(fCertificates));
+ end;
+ // Each certificate in an array of its own, so that growing the list moves the references and never
+ // the bytes the entries point at
+ SetLength(fCertificates[fCount],aDataSize);
+ Move(aData,fCertificates[fCount][0],aDataSize);
+ fEntries[fCount].Data:=PRNLUInt8Array(TRNLPointer(@fCertificates[fCount][0]));
+ fEntries[fCount].Size:=aDataSize;
+ inc(fCount);
+ result:=true;
+end;
+
+function TRNLX509TrustStore.AddPEM(const aText:TRNLRawByteString):TRNLSizeInt;
+const BeginMarker=TRNLRawByteString('-----BEGIN ');
+      EndMarker=TRNLRawByteString('-----END ');
+      Dashes=TRNLRawByteString('-----');
+var Position,LabelEnd,BodyStart,BodyEnd:TRNLSizeInt;
+    LabelName:TRNLRawByteString;
+    DER:TRNLUInt8DynamicArray;
+    Reader,Contents:TRNLASN1Reader;
+    Element:PRNLUInt8Array;
+    ElementSize:TRNLSizeInt;
+ function Find(const aNeedle:TRNLRawByteString;const aFrom:TRNLSizeInt):TRNLSizeInt;
+ var Index:TRNLSizeInt;
+ begin
+  result:=0;
+  for Index:=aFrom to length(aText)-length(aNeedle)+1 do begin
+   if (aText[Index]=aNeedle[1]) and (Copy(aText,Index,length(aNeedle))=aNeedle) then begin
+    result:=Index;
+    exit;
+   end;
+  end;
+ end;
+begin
+ result:=0;
+ Position:=1;
+ repeat
+  Position:=Find(BeginMarker,Position);
+  if Position=0 then begin
+   break;
+  end;
+  LabelEnd:=Find(Dashes,Position+length(BeginMarker));
+  if LabelEnd=0 then begin
+   break;
+  end;
+  LabelName:=Copy(aText,Position+length(BeginMarker),LabelEnd-(Position+length(BeginMarker)));
+  BodyStart:=LabelEnd+length(Dashes);
+  BodyEnd:=Find(EndMarker+LabelName+Dashes,BodyStart);
+  if BodyEnd=0 then begin
+   break;
+  end;
+  Position:=BodyEnd+length(EndMarker);
+  if (LabelName<>'CERTIFICATE') and (LabelName<>'TRUSTED CERTIFICATE') then begin
+   continue;
+  end;
+  if not TRNLBase64.Decode(Copy(aText,BodyStart,BodyEnd-BodyStart),DER) then begin
+   continue;
+  end;
+  if length(DER)<1 then begin
+   continue;
+  end;
+  // The certificate is the first DER element; anything behind it is the TRUSTED form's settings
+  Reader.Initialize(DER[0],length(DER));
+  if Reader.Read(TRNLASN1Reader.TAG_SEQUENCE,Contents) and Reader.LastElement(Element,ElementSize) then begin
+   if Add(Element^[0],ElementSize) then begin
+    inc(result);
+   end;
+  end;
+ until false;
+end;
+
+function TRNLX509TrustStore.AddFile(const aFileName:string):TRNLSizeInt;
+var Stream:TFileStream;
+    Text:TRNLRawByteString;
+begin
+ result:=0;
+ Text:='';
+ try
+  Stream:=TFileStream.Create(aFileName,fmOpenRead or fmShareDenyNone);
+  try
+   SetLength(Text,Stream.Size);
+   if length(Text)>0 then begin
+    Stream.ReadBuffer(Text[1],length(Text));
+   end;
+  finally
+   FreeAndNil(Stream);
+  end;
+ except
+  exit;
+ end;
+ if length(Text)=0 then begin
+  exit;
+ end;
+ if Pos(TRNLRawByteString('-----BEGIN '),Text)>0 then begin
+  result:=AddPEM(Text);
+ end else if Add(Text[1],length(Text)) then begin
+  result:=1;
+ end;
+end;
+
+function TRNLX509TrustStore.AddDirectory(const aDirectory:string;const aMask:string='*'):TRNLSizeInt;
+var SearchRecord:TSearchRec;
+    Directory:string;
+begin
+ result:=0;
+ Directory:=IncludeTrailingPathDelimiter(aDirectory);
+ if FindFirst(Directory+aMask,faAnyFile,SearchRecord)=0 then begin
+  try
+   repeat
+    if (SearchRecord.Attr and faDirectory)=0 then begin
+     inc(result,AddFile(Directory+SearchRecord.Name));
+    end;
+   until FindNext(SearchRecord)<>0;
+  finally
+   FindClose(SearchRecord);
+  end;
+ end;
+end;
+
+function TRNLX509TrustStore.AddSystemRoots:TRNLSizeInt;
+{$if defined(Windows)}
+var Library_:THandle;
+    OpenStore:TRNLWindowsCertOpenSystemStoreW;
+    EnumCertificates:TRNLWindowsCertEnumCertificatesInStore;
+    CloseStore:TRNLWindowsCertCloseStore;
+    Store:TRNLPointer;
+    Context:PRNLWindowsCertificateContext;
+begin
+ result:=0;
+ Library_:=LoadLibraryW(PWideChar(WideString('crypt32.dll')));
+ if Library_=0 then begin
+  exit;
+ end;
+ try
+  OpenStore:=TRNLWindowsCertOpenSystemStoreW(GetProcAddress(Library_,'CertOpenSystemStoreW'));
+  EnumCertificates:=TRNLWindowsCertEnumCertificatesInStore(GetProcAddress(Library_,'CertEnumCertificatesInStore'));
+  CloseStore:=TRNLWindowsCertCloseStore(GetProcAddress(Library_,'CertCloseStore'));
+  if not (assigned(OpenStore) and assigned(EnumCertificates) and assigned(CloseStore)) then begin
+   exit;
+  end;
+  Store:=OpenStore(0,PWideChar(WideString('ROOT')));
+  if not assigned(Store) then begin
+   exit;
+  end;
+  try
+   // The bytes of each certificate and nothing else: what Windows itself would do with them, its
+   // own TLS included, has no part in this
+   Context:=EnumCertificates(Store,nil);
+   while assigned(Context) do begin
+    if (Context^.cbCertEncoded>0) and Add(Context^.pbCertEncoded^[0],Context^.cbCertEncoded) then begin
+     inc(result);
+    end;
+    Context:=EnumCertificates(Store,Context);
+   end;
+  finally
+   CloseStore(Store,0);
+  end;
+ finally
+  FreeLibrary(Library_);
+ end;
+end;
+{$elseif defined(Darwin)}
+begin
+ // The bundle macOS ships for its LibreSSL. The Keychain would need the Security framework, which is
+ // a dependency of a different weight.
+ result:=AddFile('/etc/ssl/cert.pem');
+end;
+{$else}
+const Bundles:array[0..4] of string=
+       (
+        '/etc/ssl/certs/ca-certificates.crt',   // Debian, Ubuntu, Arch, Gentoo, Alpine
+        '/etc/pki/tls/certs/ca-bundle.crt',     // Fedora, RHEL, CentOS
+        '/etc/ssl/cert.pem',                    // Alpine, the BSDs, LibreSSL
+        '/etc/ssl/ca-bundle.pem',               // openSUSE
+        '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem'
+       );
+var Index:TRNLSizeInt;
+begin
+ result:=0;
+ for Index:=Low(Bundles) to High(Bundles) do begin
+  if FileExists(Bundles[Index]) then begin
+   result:=AddFile(Bundles[Index]);
+   if result>0 then begin
+    exit;
+   end;
+  end;
+ end;
+ // No bundle: a directory of single certificates, and on Android the system's own
+ result:=AddDirectory('/etc/ssl/certs','*.pem');
+ if result=0 then begin
+  result:=AddDirectory('/system/etc/security/cacerts','*');
+ end;
+end;
+{$ifend}
 
 procedure TRNLDTLSVerification.InitializeFingerprints;
 begin
  FillChar(TrustedRoots,SizeOf(TRNLX509.TChainEntries),#0);
  CountTrustedRoots:=0;
+ TrustStore:=nil;
  FillChar(Fingerprints,SizeOf(Fingerprints),#0);
  CountFingerprints:=0;
  Mode:=RNL_DTLS_VERIFICATION_FINGERPRINT;
@@ -23307,6 +26489,7 @@ function TRNLDTLSVerification.VerifyLeaf(const aChain:TRNLX509.TChainEntries;
 var Fingerprint:TFingerprint;
     Index:TRNLSizeInt;
     Matched:boolean;
+    Roots:TRNLX509ChainEntryDynamicArray;
 begin
 
  FillChar(aLeaf,SizeOf(TRNLX509Certificate),#0);
@@ -23317,8 +26500,22 @@ begin
  end;
 
  if Mode=RNL_DTLS_VERIFICATION_CHAIN then begin
-  result:=TRNLX509.VerifyChain(aChain,aChainLength,TrustedRoots,CountTrustedRoots,
-                               HostName,NowSecondsSinceUnixEpoch,aLeaf);
+  if assigned(TrustStore) and (TrustStore.Count>0) then begin
+   // Both lists together: the store, and whatever the application named on top of it
+   Roots:=nil;
+   SetLength(Roots,TrustStore.Count+CountTrustedRoots);
+   for Index:=0 to CountTrustedRoots-1 do begin
+    Roots[Index]:=TrustedRoots[Index];
+   end;
+   for Index:=0 to TrustStore.Count-1 do begin
+    Roots[CountTrustedRoots+Index]:=TrustStore.fEntries[Index];
+   end;
+   result:=TRNLX509.VerifyChain(aChain,aChainLength,Roots,length(Roots),
+                                HostName,NowSecondsSinceUnixEpoch,aLeaf);
+  end else begin
+   result:=TRNLX509.VerifyChain(aChain,aChainLength,TrustedRoots,CountTrustedRoots,
+                                HostName,NowSecondsSinceUnixEpoch,aLeaf);
+  end;
   exit;
  end;
 
@@ -24294,10 +27491,17 @@ begin
  IsHelloRetryRequest:=TRNLMemory.SecureIsEqual(Random_,HelloRetryRequestRandom,
                                                SizeOf(HelloRetryRequestRandom));
 
- // The session id echo, which this client never sent anything in
+ // The session id echo, empty for a DTLS 1.3 client and 32 bytes for a TLS 1.3 one
  if not Reader.ReadVector8(Data,Size) then begin
   exit;
  end;
+ if Size>SizeOf(LegacySessionIDEcho) then begin
+  exit;
+ end;
+ if Size>0 then begin
+  Move(Data^[0],LegacySessionIDEcho[0],Size);
+ end;
+ LegacySessionIDEchoSize:=Size;
 
  if not (Reader.ReadUInt16(CipherSuite) and
          Reader.ReadUInt8(LegacyCompressionMethod)) then begin
@@ -24319,15 +27523,16 @@ begin
   end;
 
   if ExtensionType=TRNLDTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS then begin
-   // In a ServerHello this is one version and not a list, unlike in the ClientHello
-   if Size<>2 then begin
+   // In a ServerHello this is one version and not a list, unlike in the ClientHello. Twice is not
+   // two answers but a malformed message, RFC 8446 section 4.2.
+   if HasSupportedVersions or (Size<>2) then begin
     exit;
    end;
    SelectedVersion:=(TRNLUInt16(Data^[0]) shl 8) or TRNLUInt16(Data^[1]);
    HasSupportedVersions:=true;
   end else if ExtensionType=TRNLDTLS13ClientHello.EXTENSION_KEY_SHARE then begin
    Inner.Initialize(Data^[0],Size);
-   if not Inner.ReadUInt16(KeyShareGroup) then begin
+   if HasKeyShare or not Inner.ReadUInt16(KeyShareGroup) then begin
     exit;
    end;
    if IsHelloRetryRequest then begin
@@ -24352,7 +27557,7 @@ begin
    HasKeyShare:=true;
   end else if ExtensionType=TRNLDTLS13ClientHello.EXTENSION_COOKIE then begin
    Inner.Initialize(Data^[0],Size);
-   if not Inner.ReadVector16(Data,Size) then begin
+   if HasCookie or not Inner.ReadVector16(Data,Size) then begin
     exit;
    end;
    if (Size<1) or (Size>MaximumCookieSize) or (not Inner.AtEnd) then begin
@@ -24361,9 +27566,11 @@ begin
    Move(Data^[0],Cookie[0],Size);
    CookieSize:=Size;
    HasCookie:=true;
+  end else begin
+   // Anything else is left alone but noted. A ServerHello may only carry extensions the client
+   // offered, and refusing an unknown one here would be a policy decision in a reader.
+   HasOtherExtensions:=true;
   end;
-  // Anything else is left alone. A ServerHello may only carry extensions the client offered, and
-  // refusing an unknown one here would be a policy decision in a reader.
 
  end;
 
@@ -24491,7 +27698,8 @@ end;
 
 function TRNLDTLS13CertificateVerify.VerifyWith(const aCertificate:TRNLX509Certificate;
                                                 const aTranscriptHash;
-                                                const aTranscriptHashSize:TRNLSizeInt):boolean;
+                                                const aTranscriptHashSize:TRNLSizeInt;
+                                                const aMinimumRSAModulusBits:TRNLSizeInt=0):boolean;
 var Content:array[0..MaximumSignedContentSize-1] of TRNLUInt8;
     ContentSize,ElementSize:TRNLSizeInt;
     Digest:TRNLSHA384Hash;
@@ -24499,9 +27707,54 @@ var Content:array[0..MaximumSignedContentSize-1] of TRNLUInt8;
     Context:TRNLSHA512Context;
     Sha256:TRNLSHA256Context;
     R_,S:array[0..TRNLP384.ElementSize-1] of TRNLUInt8;
+    RSADigest:TRNLSHA512Hash;
+    RSAHash:TRNLRSAHash;
+    RSAKey:TRNLRSAPublicKey;
 begin
 
  result:=false;
+
+ if (aMinimumRSAModulusBits>0) and
+    ((Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA256) or
+     (Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA384) or
+     (Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA512)) then begin
+  // rsae means the key is an ordinary rsaEncryption key; rsa_pss_pss would need an id-RSASSA-PSS
+  // key, which the certificate reader does not take and this client does not offer
+  if not aCertificate.HasRSAPublicKey then begin
+   exit;
+  end;
+  if not BuildSignedContent(Content,ContentSize,SizeOf(Content),
+                            ServerContext,aTranscriptHash,aTranscriptHashSize) then begin
+   exit;
+  end;
+  if not RSAKey.Initialize(aCertificate.RSAModulus^[0],aCertificate.RSAModulusSize,
+                           aCertificate.RSAExponent^[0],aCertificate.RSAExponentSize) then begin
+   exit;
+  end;
+  try
+   if RSAKey.ModulusBits<aMinimumRSAModulusBits then begin
+    exit;
+   end;
+   if Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA256 then begin
+    RSAHash:=RNL_RSA_HASH_SHA256;
+    TRNLSHA256.Process(RSADigest,Content[0],ContentSize);
+    DigestSize:=SizeOf(TRNLSHA256Hash);
+   end else if Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA384 then begin
+    RSAHash:=RNL_RSA_HASH_SHA384;
+    TRNLSHA384.Process(RSADigest,Content[0],ContentSize);
+    DigestSize:=SizeOf(TRNLSHA384Hash);
+   end else begin
+    RSAHash:=RNL_RSA_HASH_SHA512;
+    TRNLSHA512.Process(RSADigest,Content[0],ContentSize);
+    DigestSize:=SizeOf(TRNLSHA512Hash);
+   end;
+   result:=TRNLRSA.VerifyPSS(RSAKey,RSAHash,RSADigest,DigestSize,DigestSize,
+                             Signature[0],SignatureSize);
+  finally
+   RSAKey.Clear;
+  end;
+  exit;
+ end;
 
  // The algorithm names the curve as much as the digest, and both have to be the ones the
  // certificate actually carries. A P-384 key with ecdsa_secp256r1_sha256 is a peer describing a
@@ -24997,6 +28250,1473 @@ begin
  result:=true;
 end;
 
+class function TRNLTLS13CipherSuite.Supported(const aCipherSuite:TRNLUInt16):boolean;
+begin
+ result:=(aCipherSuite=AES_128_GCM_SHA256) or
+         (aCipherSuite=AES_256_GCM_SHA384) or
+         (aCipherSuite=CHACHA20_POLY1305_SHA256);
+end;
+
+class function TRNLTLS13CipherSuite.KeySize(const aCipherSuite:TRNLUInt16):TRNLSizeInt;
+begin
+ if aCipherSuite=AES_128_GCM_SHA256 then begin
+  result:=16;
+ end else begin
+  result:=32;
+ end;
+end;
+
+class function TRNLTLS13CipherSuite.Descriptor(const aCipherSuite:TRNLUInt16):TRNLHashDescriptor;
+begin
+ if aCipherSuite=AES_256_GCM_SHA384 then begin
+  result:=TRNLSHA384.Descriptor;
+ end else begin
+  result:=TRNLSHA256.Descriptor;
+ end;
+end;
+
+procedure TRNLTLS13AEAD.BuildNonce(out aNonce);
+var Sequence:array[0..7] of TRNLUInt8;
+    Index:TRNLSizeInt;
+begin
+ // RFC 8446 section 5.3: the sequence number, big endian and padded on the left to the width of the
+ // IV, XORed onto the IV
+ Move(fIV,aNonce,IVSize);
+ TRNLMemoryAccess.StoreBigEndianUInt64(Sequence[0],fSequenceNumber);
+ for Index:=0 to 7 do begin
+  PRNLUInt8Array(@aNonce)^[(IVSize-8)+Index]:=PRNLUInt8Array(@aNonce)^[(IVSize-8)+Index] xor Sequence[Index];
+ end;
+end;
+
+function TRNLTLS13AEAD.Initialize(const aCipherSuite:TRNLUInt16;
+                                  const aTrafficSecret;const aTrafficSecretSize:TRNLSizeInt):boolean;
+var Descriptor:TRNLHashDescriptor;
+    KeySize:TRNLSizeInt;
+    Nothing:TRNLUInt8;
+begin
+ Clear;
+ result:=false;
+ if not TRNLTLS13CipherSuite.Supported(aCipherSuite) then begin
+  exit;
+ end;
+ Descriptor:=TRNLTLS13CipherSuite.Descriptor(aCipherSuite);
+ if aTrafficSecretSize<>Descriptor.HashSize then begin
+  exit;
+ end;
+ KeySize:=TRNLTLS13CipherSuite.KeySize(aCipherSuite);
+ // Somewhere for the empty context to point at. Nothing is read from it.
+ Nothing:=0;
+ if not (TRNLTLS13KeySchedule.ExpandLabel(Descriptor,fKey,KeySize,
+                                          aTrafficSecret,aTrafficSecretSize,
+                                          'key',Nothing,0) and
+         TRNLTLS13KeySchedule.ExpandLabel(Descriptor,fIV,IVSize,
+                                          aTrafficSecret,aTrafficSecretSize,
+                                          'iv',Nothing,0)) then begin
+  Clear;
+  exit;
+ end;
+ if aCipherSuite<>TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256 then begin
+  if not fGCM.Initialize(fKey,KeySize) then begin
+   Clear;
+   exit;
+  end;
+ end;
+ fCipherSuite:=aCipherSuite;
+ fSequenceNumber:=0;
+ fReady:=true;
+ result:=true;
+end;
+
+function TRNLTLS13AEAD.Seal(out aCipherText;out aTag;
+                            const aAdditionalData;const aAdditionalDataSize:TRNLSizeInt;
+                            const aPlainText;const aPlainTextSize:TRNLSizeInt):boolean;
+var Nonce:array[0..IVSize-1] of TRNLUInt8;
+begin
+ result:=false;
+ // The last number would be the first to repeat a nonce. Nothing reaches it - 2^64 records - but a
+ // counter which can wrap is a counter which should say no instead.
+ if (not fReady) or (fSequenceNumber=TRNLUInt64($ffffffffffffffff)) then begin
+  exit;
+ end;
+ BuildNonce(Nonce);
+ if fCipherSuite=TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256 then begin
+  TRNLChaCha20Poly1305.Encrypt(aCipherText,aTag,fKey,Nonce,
+                               aAdditionalData,aAdditionalDataSize,
+                               aPlainText,aPlainTextSize);
+  result:=true;
+ end else begin
+  result:=fGCM.Encrypt(aCipherText,aTag,Nonce,
+                       aAdditionalData,aAdditionalDataSize,
+                       aPlainText,aPlainTextSize);
+ end;
+ inc(fSequenceNumber);
+ FillChar(Nonce,SizeOf(Nonce),#0);
+end;
+
+function TRNLTLS13AEAD.Open(out aPlainText;const aTag;
+                            const aAdditionalData;const aAdditionalDataSize:TRNLSizeInt;
+                            const aCipherText;const aCipherTextSize:TRNLSizeInt):boolean;
+var Nonce:array[0..IVSize-1] of TRNLUInt8;
+begin
+ result:=false;
+ if (not fReady) or (fSequenceNumber=TRNLUInt64($ffffffffffffffff)) then begin
+  exit;
+ end;
+ BuildNonce(Nonce);
+ if fCipherSuite=TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256 then begin
+  result:=TRNLChaCha20Poly1305.Decrypt(aPlainText,fKey,Nonce,aTag,
+                                       aAdditionalData,aAdditionalDataSize,
+                                       aCipherText,aCipherTextSize);
+ end else begin
+  result:=fGCM.Decrypt(aPlainText,Nonce,aTag,
+                       aAdditionalData,aAdditionalDataSize,
+                       aCipherText,aCipherTextSize);
+ end;
+ inc(fSequenceNumber);
+ FillChar(Nonce,SizeOf(Nonce),#0);
+end;
+
+procedure TRNLTLS13AEAD.Clear;
+begin
+ fGCM.Clear;
+ FillChar(self,SizeOf(TRNLTLS13AEAD),#0);
+end;
+
+class function TRNLTLS13Record.Protect(out aRecord;out aRecordSize:TRNLSizeInt;
+                                       const aMaximumRecordSize:TRNLSizeInt;
+                                       var aAEAD:TRNLTLS13AEAD;
+                                       const aContentType:TRNLUInt8;
+                                       const aContent;const aContentSize:TRNLSizeInt):boolean;
+var Output:PRNLUInt8Array;
+    Size:TRNLSizeInt;
+begin
+
+ result:=false;
+ aRecordSize:=0;
+
+ if (aContentSize<0) or (aContentSize>MaximumPlainTextSize) then begin
+  exit;
+ end;
+ Size:=HeaderSize+aContentSize+1+TRNLTLS13AEAD.TagSize;
+ if Size>aMaximumRecordSize then begin
+  exit;
+ end;
+
+ // The header is written first because it is the additional data, and it says application_data
+ // and 1.2 whatever is inside: from outside, every protected record of TLS 1.3 looks the same
+ Output:=@aRecord;
+ Output^[0]:=CONTENT_TYPE_APPLICATION_DATA;
+ TRNLMemoryAccess.StoreBigEndianUInt16(Output^[1],LegacyRecordVersion);
+ TRNLMemoryAccess.StoreBigEndianUInt16(Output^[3],TRNLUInt16(aContentSize+1+TRNLTLS13AEAD.TagSize));
+
+ // TLSInnerPlaintext, content and then the real type, laid out where the ciphertext goes and
+ // encrypted onto itself
+ if aContentSize>0 then begin
+  Move(aContent,Output^[HeaderSize],aContentSize);
+ end;
+ Output^[HeaderSize+aContentSize]:=aContentType;
+ if not aAEAD.Seal(Output^[HeaderSize],Output^[HeaderSize+aContentSize+1],
+                   Output^[0],HeaderSize,
+                   Output^[HeaderSize],aContentSize+1) then begin
+  exit;
+ end;
+
+ aRecordSize:=Size;
+ result:=true;
+
+end;
+
+class function TRNLTLS13Record.Unprotect(out aContent;out aContentSize:TRNLSizeInt;
+                                         out aContentType:TRNLUInt8;
+                                         var aAEAD:TRNLTLS13AEAD;
+                                         const aRecord;const aRecordSize:TRNLSizeInt):boolean;
+var Input,Output:PRNLUInt8Array;
+    Size,CipherTextSize,Index:TRNLSizeInt;
+begin
+
+ result:=false;
+ aContentSize:=0;
+ aContentType:=0;
+
+ Input:=@aRecord;
+ if aRecordSize<HeaderSize then begin
+  exit;
+ end;
+ // The outer type is always application_data once there are keys, RFC 8446 section 5.2. The legacy
+ // version is not looked at: it is part of the additional data, so a changed one fails the tag.
+ if Input^[0]<>CONTENT_TYPE_APPLICATION_DATA then begin
+  exit;
+ end;
+ Size:=TRNLMemoryAccess.LoadBigEndianUInt16(Input^[3]);
+ if (Size<(1+TRNLTLS13AEAD.TagSize)) or (Size>MaximumCipherTextSize) or
+    ((HeaderSize+Size)<>aRecordSize) then begin
+  exit;
+ end;
+
+ CipherTextSize:=Size-TRNLTLS13AEAD.TagSize;
+ Output:=@aContent;
+ if not aAEAD.Open(Output^[0],Input^[HeaderSize+CipherTextSize],
+                   Input^[0],HeaderSize,
+                   Input^[HeaderSize],CipherTextSize) then begin
+  exit;
+ end;
+
+ // The real type is the last byte which is not zero; everything behind it is padding. A record with
+ // no non-zero byte at all has no type, which RFC 8446 section 5.4 makes an unexpected message.
+ Index:=CipherTextSize-1;
+ while (Index>=0) and (Output^[Index]=0) do begin
+  dec(Index);
+ end;
+ if (Index<0) or (Index>MaximumPlainTextSize) then begin
+  exit;
+ end;
+ aContentType:=Output^[Index];
+ aContentSize:=Index;
+ result:=true;
+
+end;
+
+function TRNLTLS13Transcript.Initialize(const aDescriptor:TRNLHashDescriptor):boolean;
+begin
+ FillChar(fContext,SizeOf(fContext),#0);
+ result:=aDescriptor.Valid;
+ if result then begin
+  fDescriptor:=aDescriptor;
+  fDescriptor.Initialize(fContext);
+ end;
+end;
+
+procedure TRNLTLS13Transcript.Restart(const aFirstClientHello;const aFirstClientHelloSize:TRNLSizeInt);
+var Hash:array[0..MaximumHashSize-1] of TRNLUInt8;
+    Header:array[0..3] of TRNLUInt8;
+begin
+ // message_hash, a uint24 length of Hash.length, and Hash(ClientHello1)
+ fDescriptor.Initialize(fContext);
+ fDescriptor.Update(fContext,aFirstClientHello,aFirstClientHelloSize);
+ fDescriptor.Finalize(fContext,Hash);
+ fDescriptor.Initialize(fContext);
+ Header[0]:=TYPE_MESSAGE_HASH;
+ Header[1]:=0;
+ Header[2]:=0;
+ Header[3]:=TRNLUInt8(fDescriptor.HashSize);
+ fDescriptor.Update(fContext,Header,SizeOf(Header));
+ fDescriptor.Update(fContext,Hash,fDescriptor.HashSize);
+ FillChar(Hash,SizeOf(Hash),#0);
+end;
+
+procedure TRNLTLS13Transcript.Add(const aMessage;const aMessageSize:TRNLSizeInt);
+begin
+ fDescriptor.Update(fContext,aMessage,aMessageSize);
+end;
+
+procedure TRNLTLS13Transcript.Snapshot(out aHash);
+var Copy:array[0..TRNLHashDescriptor.MaximumContextSize-1] of TRNLUInt8;
+begin
+ // Every hash context here is plain data without pointers, so a copy of its bytes is a copy of the
+ // hash, which can be finalised while the original runs on
+ Move(fContext,Copy,fDescriptor.ContextSize);
+ fDescriptor.Finalize(Copy,aHash);
+ FillChar(Copy,SizeOf(Copy),#0);
+end;
+
+function TRNLTLS13Transcript.HashSize:TRNLSizeInt;
+begin
+ result:=fDescriptor.HashSize;
+end;
+
+procedure TRNLTLS13Transcript.Clear;
+begin
+ FillChar(self,SizeOf(TRNLTLS13Transcript),#0);
+end;
+
+class function TRNLTLS13ClientHello.IsHostName(const aName:TRNLRawByteString):boolean;
+var Index:TRNLSizeInt;
+    AllDigitsAndDots:boolean;
+begin
+ result:=false;
+ if (length(aName)<1) or (length(aName)>255) then begin
+  exit;
+ end;
+ // An IPv6 literal has colons, and an IPv4 one nothing but digits and dots
+ AllDigitsAndDots:=true;
+ for Index:=1 to length(aName) do begin
+  if aName[Index]=':' then begin
+   exit;
+  end;
+  if not (aName[Index] in ['0'..'9','.']) then begin
+   AllDigitsAndDots:=false;
+  end;
+ end;
+ result:=not AllDigitsAndDots;
+end;
+
+class function TRNLTLS13ClientHello.OffersProtocol(const aProtocols,aProtocol:TRNLRawByteString):boolean;
+var Start,Index:TRNLSizeInt;
+begin
+ result:=false;
+ if length(aProtocol)<1 then begin
+  exit;
+ end;
+ Start:=1;
+ for Index:=1 to length(aProtocols)+1 do begin
+  if (Index>length(aProtocols)) or (aProtocols[Index]=',') then begin
+   if (Index-Start)=length(aProtocol) then begin
+    if Copy(aProtocols,Start,Index-Start)=aProtocol then begin
+     result:=true;
+     exit;
+    end;
+   end;
+   Start:=Index+1;
+  end;
+ end;
+end;
+
+class function TRNLTLS13ClientHello.Write_(out aBody;out aBodySize:TRNLSizeInt;
+                                           const aMaximumBodySize:TRNLSizeInt;
+                                           const aRandom;
+                                           const aLegacySessionID;
+                                           const aPreferAESGCM:boolean;
+                                           const aX25519PublicKey;
+                                           const aSecp256r1PublicKey;const aSecp256r1PublicKeySize:TRNLSizeInt;
+                                           const aCookie;const aCookieSize:TRNLSizeInt;
+                                           const aServerName:TRNLRawByteString;
+                                           const aProtocols:TRNLRawByteString):boolean;
+var Writer:TRNLTLSWriter;
+    Extensions,Inner,List,Name,Start,Index:TRNLSizeInt;
+begin
+
+ aBodySize:=0;
+ Writer.Initialize(aBody,aMaximumBodySize);
+
+ Writer.WriteUInt16(VERSION_TLS12);
+ Writer.WriteBytes(aRandom,RandomSize);
+ Inner:=Writer.BeginVector8;
+ Writer.WriteBytes(aLegacySessionID,LegacySessionIDSize);
+ Writer.EndVector8(Inner);
+
+ Inner:=Writer.BeginVector16;
+ if aPreferAESGCM then begin
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.AES_256_GCM_SHA384);
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256);
+ end else begin
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256);
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Writer.WriteUInt16(TRNLTLS13CipherSuite.AES_256_GCM_SHA384);
+ end;
+ Writer.EndVector16(Inner);
+
+ // legacy_compression_methods, which has to be the one null method
+ Inner:=Writer.BeginVector8;
+ Writer.WriteUInt8(0);
+ Writer.EndVector8(Inner);
+
+ Extensions:=Writer.BeginVector16;
+
+ if IsHostName(aServerName) then begin
+  Writer.WriteUInt16(EXTENSION_SERVER_NAME);
+  Inner:=Writer.BeginVector16;
+  List:=Writer.BeginVector16;
+  Writer.WriteUInt8(0); // host_name
+  Name:=Writer.BeginVector16;
+  Writer.WriteBytes(aServerName[1],length(aServerName));
+  Writer.EndVector16(Name);
+  Writer.EndVector16(List);
+  Writer.EndVector16(Inner);
+ end;
+
+ Writer.WriteUInt16(EXTENSION_SUPPORTED_GROUPS);
+ Inner:=Writer.BeginVector16;
+ List:=Writer.BeginVector16;
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.GROUP_X25519);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.GROUP_SECP256R1);
+ Writer.EndVector16(List);
+ Writer.EndVector16(Inner);
+
+ // The CertificateVerify schemes first, then the ones a certificate may be signed with on top. With
+ // no signature_algorithms_cert, this one list answers for both, RFC 8446 section 4.2.3.
+ Writer.WriteUInt16(EXTENSION_SIGNATURE_ALGORITHMS);
+ Inner:=Writer.BeginVector16;
+ List:=Writer.BeginVector16;
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_ECDSA_SECP256R1_SHA256);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_ECDSA_SECP384R1_SHA384);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA256);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA384);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA512);
+ Writer.WriteUInt16(SIGNATURE_RSA_PKCS1_SHA256);
+ Writer.WriteUInt16(SIGNATURE_RSA_PKCS1_SHA384);
+ Writer.WriteUInt16(SIGNATURE_RSA_PKCS1_SHA512);
+ Writer.EndVector16(List);
+ Writer.EndVector16(Inner);
+
+ Writer.WriteUInt16(EXTENSION_SUPPORTED_VERSIONS);
+ Inner:=Writer.BeginVector16;
+ List:=Writer.BeginVector8;
+ Writer.WriteUInt16(VERSION_TLS13);
+ Writer.EndVector8(List);
+ Writer.EndVector16(Inner);
+
+ // Both shares, for the same reason as in the DTLS 1.3 ClientHello: offering one and being told to
+ // send the other costs a whole round trip
+ Writer.WriteUInt16(EXTENSION_KEY_SHARE);
+ Inner:=Writer.BeginVector16;
+ List:=Writer.BeginVector16;
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.GROUP_X25519);
+ Name:=Writer.BeginVector16;
+ Writer.WriteBytes(aX25519PublicKey,SizeOf(TRNLKey));
+ Writer.EndVector16(Name);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.GROUP_SECP256R1);
+ Name:=Writer.BeginVector16;
+ Writer.WriteBytes(aSecp256r1PublicKey,aSecp256r1PublicKeySize);
+ Writer.EndVector16(Name);
+ Writer.EndVector16(List);
+ Writer.EndVector16(Inner);
+
+ if length(aProtocols)>0 then begin
+  Writer.WriteUInt16(EXTENSION_APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
+  Inner:=Writer.BeginVector16;
+  List:=Writer.BeginVector16;
+  Start:=1;
+  for Index:=1 to length(aProtocols)+1 do begin
+   if (Index>length(aProtocols)) or (aProtocols[Index]=',') then begin
+    if (Index-Start)>255 then begin
+     exit;
+    end;
+    if Index>Start then begin
+     Name:=Writer.BeginVector8;
+     Writer.WriteBytes(aProtocols[Start],Index-Start);
+     Writer.EndVector8(Name);
+    end;
+    Start:=Index+1;
+   end;
+  end;
+  Writer.EndVector16(List);
+  Writer.EndVector16(Inner);
+ end;
+
+ if aCookieSize>0 then begin
+  Writer.WriteUInt16(EXTENSION_COOKIE);
+  Inner:=Writer.BeginVector16;
+  List:=Writer.BeginVector16;
+  Writer.WriteBytes(aCookie,aCookieSize);
+  Writer.EndVector16(List);
+  Writer.EndVector16(Inner);
+ end;
+
+ Writer.EndVector16(Extensions);
+
+ result:=Writer.Valid;
+ if result then begin
+  aBodySize:=Writer.Size;
+ end;
+
+end;
+
+function TRNLTLS13EncryptedExtensions.Parse(const aData;const aDataSize:TRNLSizeInt):boolean;
+var Reader,Extensions,Inner,List:TRNLTLSReader;
+    Data:PRNLUInt8Array;
+    Size:TRNLSizeInt;
+    ExtensionType:TRNLUInt16;
+begin
+
+ result:=false;
+ HasServerName:=false;
+ HasSupportedGroups:=false;
+ HasProtocol:=false;
+ Protocol:='';
+ HasOtherExtensions:=false;
+
+ Reader.Initialize(aData,aDataSize);
+ if not (Reader.ReadVector16(Data,Size) and Reader.AtEnd) then begin
+  exit;
+ end;
+ Extensions.Initialize(Data^[0],Size);
+
+ while not Extensions.AtEnd do begin
+  if not (Extensions.ReadUInt16(ExtensionType) and Extensions.ReadVector16(Data,Size)) then begin
+   exit;
+  end;
+  if ExtensionType=TRNLTLS13ClientHello.EXTENSION_SERVER_NAME then begin
+   // The acknowledgement of server_name is the extension with nothing in it, RFC 6066 section 3
+   if HasServerName or (Size<>0) then begin
+    exit;
+   end;
+   HasServerName:=true;
+  end else if ExtensionType=TRNLTLS13ClientHello.EXTENSION_SUPPORTED_GROUPS then begin
+   // The server's own preference, which a client may remember for next time and this one does not
+   if HasSupportedGroups then begin
+    exit;
+   end;
+   HasSupportedGroups:=true;
+  end else if ExtensionType=TRNLTLS13ClientHello.EXTENSION_APPLICATION_LAYER_PROTOCOL_NEGOTIATION then begin
+   if HasProtocol then begin
+    exit;
+   end;
+   Inner.Initialize(Data^[0],Size);
+   if not (Inner.ReadVector16(Data,Size) and Inner.AtEnd) then begin
+    exit;
+   end;
+   List.Initialize(Data^[0],Size);
+   if not (List.ReadVector8(Data,Size) and List.AtEnd and (Size>0)) then begin
+    exit;
+   end;
+   SetLength(Protocol,Size);
+   Move(Data^[0],Protocol[1],Size);
+   HasProtocol:=true;
+  end else begin
+   HasOtherExtensions:=true;
+  end;
+ end;
+
+ result:=true;
+
+end;
+
+constructor TRNLTLS13Client.Create(const aRandomGenerator:TRNLRandomGenerator;
+                                   const aServerName:TRNLRawByteString;
+                                   const aVerification:TRNLDTLSVerification;
+                                   const aProtocols:TRNLRawByteString='');
+begin
+ inherited Create;
+ fRandomGenerator:=aRandomGenerator;
+ fServerName:=aServerName;
+ fVerification:=aVerification;
+ fProtocols:=aProtocols;
+ fState:=RNL_TLS13_CLIENT_STATE_IDLE;
+ fFailure:=RNL_DTLS12_CLIENT_FAILURE_NONE;
+ fAlertDescription:=0;
+ fSentAlertDescription:=0;
+ fCertificateVerdict:=RNL_X509_VERDICT_ACCEPTED;
+ fCipherSuite:=0;
+ fProtocol:='';
+ SetLength(fRecordContent,TRNLTLS13Record.MaximumCipherTextSize);
+end;
+
+destructor TRNLTLS13Client.Destroy;
+begin
+ fReadAEAD.Clear;
+ fWriteAEAD.Clear;
+ fKeySchedule.Clear;
+ fTranscript.Clear;
+ FillChar(fX25519PrivateKey,SizeOf(TRNLKey),#0);
+ FillChar(fSecp256r1PrivateKey,SizeOf(fSecp256r1PrivateKey),#0);
+ if length(fRecordContent)>0 then begin
+  FillChar(fRecordContent[0],length(fRecordContent),#0);
+ end;
+ if length(fReceived)>0 then begin
+  FillChar(fReceived[0],length(fReceived),#0);
+ end;
+ inherited Destroy;
+end;
+
+procedure TRNLTLS13Client.Append(var aBuffer:TRNLUInt8DynamicArray;var aSize:TRNLSizeInt;
+                                 const aData;const aDataSize:TRNLSizeInt);
+var Capacity:TRNLSizeInt;
+begin
+ if aDataSize<=0 then begin
+  exit;
+ end;
+ Capacity:=length(aBuffer);
+ if (aSize+aDataSize)>Capacity then begin
+  if Capacity<4096 then begin
+   Capacity:=4096;
+  end;
+  while Capacity<(aSize+aDataSize) do begin
+   Capacity:=Capacity*2;
+  end;
+  SetLength(aBuffer,Capacity);
+ end;
+ Move(aData,aBuffer[aSize],aDataSize);
+ inc(aSize,aDataSize);
+end;
+
+procedure TRNLTLS13Client.Consume(var aBuffer:TRNLUInt8DynamicArray;var aSize:TRNLSizeInt;
+                                  const aCount:TRNLSizeInt);
+begin
+ if aCount>=aSize then begin
+  aSize:=0;
+ end else if aCount>0 then begin
+  Move(aBuffer[aCount],aBuffer[0],aSize-aCount);
+  dec(aSize,aCount);
+ end;
+end;
+
+procedure TRNLTLS13Client.Fail(const aFailure:TRNLDTLS12ClientFailure;const aAlertDescription:TRNLUInt8);
+begin
+ if fState=RNL_TLS13_CLIENT_STATE_FAILED then begin
+  exit;
+ end;
+ fFailure:=aFailure;
+ // Zero means none is sent: close_notify never goes out through here, and a failure which an alert
+ // from the peer caused is not answered with another one
+ if aAlertDescription<>0 then begin
+  fSentAlertDescription:=aAlertDescription;
+  QueueAlert(ALERT_LEVEL_FATAL,aAlertDescription);
+ end;
+ fState:=RNL_TLS13_CLIENT_STATE_FAILED;
+ fReadAEAD.Clear;
+ fWriteAEAD.Clear;
+ fKeySchedule.Clear;
+ fIncomingSize:=0;
+ fHandshakeSize:=0;
+end;
+
+function TRNLTLS13Client.QueuePlainRecord(const aContentType:TRNLUInt8;const aLegacyVersion:TRNLUInt16;
+                                          const aContent;const aContentSize:TRNLSizeInt):boolean;
+var Header:array[0..TRNLTLS13Record.HeaderSize-1] of TRNLUInt8;
+begin
+ result:=(aContentSize>0) and (aContentSize<=TRNLTLS13Record.MaximumPlainTextSize);
+ if result then begin
+  Header[0]:=aContentType;
+  TRNLMemoryAccess.StoreBigEndianUInt16(Header[1],aLegacyVersion);
+  TRNLMemoryAccess.StoreBigEndianUInt16(Header[3],TRNLUInt16(aContentSize));
+  Append(fOutgoing,fOutgoingSize,Header,SizeOf(Header));
+  Append(fOutgoing,fOutgoingSize,aContent,aContentSize);
+ end;
+end;
+
+function TRNLTLS13Client.QueueProtectedRecord(const aContentType:TRNLUInt8;
+                                              const aContent;const aContentSize:TRNLSizeInt):boolean;
+var Buffer:array[0..TRNLTLS13Record.MaximumRecordSize-1] of TRNLUInt8;
+    Offset,ChunkSize,RecordSize:TRNLSizeInt;
+begin
+ result:=false;
+ // Content longer than one record goes into as many as it takes. A handshake message may be split
+ // that way; it is only interleaving with other content types which RFC 8446 section 5.1 forbids.
+ Offset:=0;
+ repeat
+  ChunkSize:=aContentSize-Offset;
+  if ChunkSize>TRNLTLS13Record.MaximumPlainTextSize then begin
+   ChunkSize:=TRNLTLS13Record.MaximumPlainTextSize;
+  end;
+  if not TRNLTLS13Record.Protect(Buffer,RecordSize,SizeOf(Buffer),fWriteAEAD,aContentType,
+                                 PRNLUInt8Array(@aContent)^[Offset],ChunkSize) then begin
+   exit;
+  end;
+  Append(fOutgoing,fOutgoingSize,Buffer,RecordSize);
+  inc(Offset,ChunkSize);
+ until Offset>=aContentSize;
+ FillChar(Buffer,SizeOf(Buffer),#0);
+ result:=true;
+end;
+
+function TRNLTLS13Client.QueueHandshakeMessage(const aMessageType:TRNLUInt8;
+                                               const aBody;const aBodySize:TRNLSizeInt;
+                                               const aProtected:boolean;
+                                               const aIntoTranscript:boolean):boolean;
+var Message_:TRNLUInt8DynamicArray;
+begin
+ Message_:=nil;
+ SetLength(Message_,4+aBodySize);
+ Message_[0]:=aMessageType;
+ Message_[1]:=TRNLUInt8(aBodySize shr 16);
+ Message_[2]:=TRNLUInt8(aBodySize shr 8);
+ Message_[3]:=TRNLUInt8(aBodySize);
+ if aBodySize>0 then begin
+  Move(aBody,Message_[4],aBodySize);
+ end;
+ if aIntoTranscript then begin
+  fTranscript.Add(Message_[0],length(Message_));
+ end;
+ if aProtected then begin
+  result:=QueueProtectedRecord(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,Message_[0],length(Message_));
+ end else begin
+  result:=QueuePlainRecord(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,TRNLTLS13Record.LegacyRecordVersion,
+                           Message_[0],length(Message_));
+ end;
+end;
+
+procedure TRNLTLS13Client.QueueAlert(const aLevel,aDescription:TRNLUInt8);
+var Alert:array[0..1] of TRNLUInt8;
+begin
+ Alert[0]:=aLevel;
+ Alert[1]:=aDescription;
+ // Under protection once there are keys to write with, in the clear before
+ if fWriteAEAD.Ready then begin
+  QueueProtectedRecord(TRNLTLS13Record.CONTENT_TYPE_ALERT,Alert,SizeOf(Alert));
+ end else begin
+  QueuePlainRecord(TRNLTLS13Record.CONTENT_TYPE_ALERT,TRNLTLS13Record.LegacyRecordVersion,
+                   Alert,SizeOf(Alert));
+ end;
+end;
+
+function TRNLTLS13Client.SendClientHello(const aCookie;const aCookieSize:TRNLSizeInt):boolean;
+var Body:array[0..4095] of TRNLUInt8;
+    BodySize:TRNLSizeInt;
+    RecordVersion:TRNLUInt16;
+begin
+ result:=false;
+ if not TRNLTLS13ClientHello.Write_(Body,BodySize,SizeOf(Body),
+                                    fClientRandom,
+                                    fLegacySessionID,
+                                    TRNLAES.HardwareInUse,
+                                    fX25519PublicKey,
+                                    fSecp256r1PublicKey,TRNLP256.PointSize,
+                                    aCookie,aCookieSize,
+                                    fServerName,
+                                    fProtocols) then begin
+  exit;
+ end;
+ fClientHelloSize:=4+BodySize;
+ SetLength(fClientHello,fClientHelloSize);
+ fClientHello[0]:=TYPE_CLIENT_HELLO;
+ fClientHello[1]:=TRNLUInt8(BodySize shr 16);
+ fClientHello[2]:=TRNLUInt8(BodySize shr 8);
+ fClientHello[3]:=TRNLUInt8(BodySize);
+ Move(Body,fClientHello[4],BodySize);
+ // RFC 8446 section 5.1: an initial ClientHello may carry 0x0301 in its record header, for the sake of
+ // servers which never learned what a higher number there means, and everybody sends that. The second
+ // one after a HelloRetryRequest goes to a server which has just shown it speaks 1.3.
+ if fHelloRetried then begin
+  RecordVersion:=TRNLTLS13Record.LegacyRecordVersion;
+ end else begin
+  RecordVersion:=TRNLUInt16($0301);
+ end;
+ result:=QueuePlainRecord(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,RecordVersion,
+                          fClientHello[0],fClientHelloSize);
+end;
+
+function TRNLTLS13Client.SendChangeCipherSpecOnce:boolean;
+const ChangeCipherSpec:array[0..0] of TRNLUInt8=(1);
+begin
+ // RFC 8446 appendix D.4: with a legacy_session_id, the client sends one change_cipher_spec in the
+ // clear before its second flight, which is what a box in the path expects to see before encrypted
+ // records begin. Meaningless to a TLS 1.3 server, which drops it.
+ result:=true;
+ if not fSentChangeCipherSpec then begin
+  fSentChangeCipherSpec:=true;
+  result:=QueuePlainRecord(TRNLTLS13Record.CONTENT_TYPE_CHANGE_CIPHER_SPEC,
+                           TRNLTLS13Record.LegacyRecordVersion,
+                           ChangeCipherSpec,SizeOf(ChangeCipherSpec));
+ end;
+end;
+
+procedure TRNLTLS13Client.Start;
+var Nothing:TRNLUInt8;
+begin
+ if fState<>RNL_TLS13_CLIENT_STATE_IDLE then begin
+  exit;
+ end;
+ fRandomGenerator.GetRandomBytes(fClientRandom,SizeOf(fClientRandom));
+ fRandomGenerator.GetRandomBytes(fLegacySessionID,SizeOf(fLegacySessionID));
+ TRNLX25519.GeneratePublicPrivateKeyPair(fRandomGenerator,fX25519PublicKey,fX25519PrivateKey);
+ TRNLP256.GenerateKeyPair(fRandomGenerator,fSecp256r1PrivateKey,fSecp256r1PublicKey);
+ Nothing:=0;
+ if SendClientHello(Nothing,0) then begin
+  fState:=RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_HELLO;
+ end else begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,0);
+ end;
+end;
+
+procedure TRNLTLS13Client.ProcessIncoming(const aData;const aDataSize:TRNLSizeInt);
+begin
+ // Before the start nothing can be expected, and after a failure or close_notify nothing may be
+ // read: RFC 8446 section 6.1 says data after close_notify is to be ignored
+ if (aDataSize<=0) or
+    (fState=RNL_TLS13_CLIENT_STATE_IDLE) or
+    (fState=RNL_TLS13_CLIENT_STATE_FAILED) or
+    (fState=RNL_TLS13_CLIENT_STATE_CLOSED) then begin
+  exit;
+ end;
+ Append(fIncoming,fIncomingSize,aData,aDataSize);
+ ProcessRecords;
+end;
+
+procedure TRNLTLS13Client.ProcessRecords;
+var Offset,RecordSize,ContentSize,Size:TRNLSizeInt;
+    ContentType,InnerType:TRNLUInt8;
+    RecordData,Content:PRNLUInt8Array;
+begin
+
+ Offset:=0;
+
+ while (fState<>RNL_TLS13_CLIENT_STATE_FAILED) and
+       (fState<>RNL_TLS13_CLIENT_STATE_CLOSED) and
+       ((fIncomingSize-Offset)>=TRNLTLS13Record.HeaderSize) do begin
+
+  ContentType:=fIncoming[Offset];
+  Size:=TRNLMemoryAccess.LoadBigEndianUInt16(fIncoming[Offset+3]);
+  // Judged before waiting for the rest: a length above the limit is an error now, not after the
+  // peer has made this side buffer it
+  if Size>TRNLTLS13Record.MaximumCipherTextSize then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_RECORD_OVERFLOW);
+   break;
+  end;
+  RecordSize:=TRNLTLS13Record.HeaderSize+Size;
+  if (fIncomingSize-Offset)<RecordSize then begin
+   break;
+  end;
+  RecordData:=@fIncoming[Offset];
+  inc(Offset,RecordSize);
+
+  if ContentType=TRNLTLS13Record.CONTENT_TYPE_CHANGE_CIPHER_SPEC then begin
+   // RFC 8446 section 5: one unprotected byte 0x01, between the first ClientHello and the peer's
+   // Finished, to be dropped without further processing. Anything else of this type is an error.
+   if (Size<>1) or (RecordData^[TRNLTLS13Record.HeaderSize]<>1) or
+      (fState=RNL_TLS13_CLIENT_STATE_ESTABLISHED) or (fHandshakeSize<>0) then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+    break;
+   end;
+   continue;
+  end;
+
+  if fReadAEAD.Ready then begin
+   if ContentType<>TRNLTLS13Record.CONTENT_TYPE_APPLICATION_DATA then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+    break;
+   end;
+   if not TRNLTLS13Record.Unprotect(fRecordContent[0],ContentSize,InnerType,fReadAEAD,
+                                    RecordData^[0],RecordSize) then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_BAD_RECORD_MAC);
+    break;
+   end;
+   Content:=@fRecordContent[0];
+  end else begin
+   // Before the keys only handshake and alert travel, and in the clear
+   if (ContentType<>TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE) and
+      (ContentType<>TRNLTLS13Record.CONTENT_TYPE_ALERT) then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+    break;
+   end;
+   if Size>TRNLTLS13Record.MaximumPlainTextSize then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_RECORD_OVERFLOW);
+    break;
+   end;
+   InnerType:=ContentType;
+   Content:=@RecordData^[TRNLTLS13Record.HeaderSize];
+   ContentSize:=Size;
+  end;
+
+  case InnerType of
+   TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE:begin
+    // An empty handshake record is forbidden, RFC 8446 section 5.1
+    if ContentSize=0 then begin
+     Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+     break;
+    end;
+    Append(fHandshake,fHandshakeSize,Content^[0],ContentSize);
+    ProcessHandshakeMessages;
+   end;
+   TRNLTLS13Record.CONTENT_TYPE_ALERT:begin
+    // Nor may anything come between the records a handshake message is split across
+    if fHandshakeSize<>0 then begin
+     Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+     break;
+    end;
+    HandleAlert(Content^[0],ContentSize);
+   end;
+   TRNLTLS13Record.CONTENT_TYPE_APPLICATION_DATA:begin
+    if (fState<>RNL_TLS13_CLIENT_STATE_ESTABLISHED) or (fHandshakeSize<>0) then begin
+     Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+     break;
+    end;
+    if ContentSize>0 then begin
+     if (fReceivedHead>0) and (fReceivedHead>=(fReceivedSize shr 1)) then begin
+      Move(fReceived[fReceivedHead],fReceived[0],fReceivedSize-fReceivedHead);
+      dec(fReceivedSize,fReceivedHead);
+      fReceivedHead:=0;
+     end;
+     Append(fReceived,fReceivedSize,Content^[0],ContentSize);
+    end;
+   end;
+   else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+    break;
+   end;
+  end;
+
+ end;
+
+ if fState=RNL_TLS13_CLIENT_STATE_FAILED then begin
+  fIncomingSize:=0;
+ end else begin
+  Consume(fIncoming,fIncomingSize,Offset);
+ end;
+
+end;
+
+procedure TRNLTLS13Client.HandleAlert(const aContent;const aContentSize:TRNLSizeInt);
+var Description:TRNLUInt8;
+begin
+ if aContentSize<>2 then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ Description:=PRNLUInt8Array(@aContent)^[1];
+ if Description=ALERT_CLOSE_NOTIFY then begin
+  if fState=RNL_TLS13_CLIENT_STATE_ESTABLISHED then begin
+   // The orderly end of what the peer sends. This side may go on sending until it closes too.
+   fState:=RNL_TLS13_CLIENT_STATE_CLOSED;
+   fReadAEAD.Clear;
+  end else begin
+   // In the middle of a handshake it is no orderly end of anything
+   fAlertDescription:=Description;
+   Fail(RNL_DTLS12_CLIENT_FAILURE_ALERT,0);
+  end;
+ end else if Description=ALERT_USER_CANCELED then begin
+  // RFC 8446 section 6.1: a close_notify follows, and that one does the closing
+ end else begin
+  // Every other alert is fatal in TLS 1.3, whatever level it claims, section 6
+  fAlertDescription:=Description;
+  Fail(RNL_DTLS12_CLIENT_FAILURE_ALERT,0);
+ end;
+end;
+
+procedure TRNLTLS13Client.ProcessHandshakeMessages;
+var Offset,MessageStart,BodySize:TRNLSizeInt;
+    MessageType:TRNLUInt8;
+    KeysChanged:boolean;
+begin
+
+ Offset:=0;
+
+ while (fState<>RNL_TLS13_CLIENT_STATE_FAILED) and ((fHandshakeSize-Offset)>=4) do begin
+
+  MessageType:=fHandshake[Offset];
+  BodySize:=(TRNLSizeInt(fHandshake[Offset+1]) shl 16) or
+            (TRNLSizeInt(fHandshake[Offset+2]) shl 8) or
+            TRNLSizeInt(fHandshake[Offset+3]);
+  if BodySize>MaximumHandshakeMessageSize then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+   break;
+  end;
+  if (fHandshakeSize-Offset)<(4+BodySize) then begin
+   break;
+  end;
+  MessageStart:=Offset;
+  inc(Offset,4+BodySize);
+
+  // Three messages change the keys records are read with: the ServerHello, the server's Finished
+  // and a KeyUpdate. RFC 8446 section 5.1 forbids a handshake message to straddle such a change,
+  // so whatever follows one of them in the same record is an error, not the start of something.
+  KeysChanged:=((MessageType=TYPE_SERVER_HELLO) and
+                (fState=RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_HELLO)) or
+               ((MessageType=TYPE_FINISHED) and
+                (fState=RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_FINISHED)) or
+               ((MessageType=TYPE_KEY_UPDATE) and
+                (fState=RNL_TLS13_CLIENT_STATE_ESTABLISHED));
+
+  HandleHandshakeMessage(MessageType,
+                         fHandshake[MessageStart],4+BodySize,
+                         fHandshake[MessageStart+4],BodySize);
+
+  if KeysChanged and (fState<>RNL_TLS13_CLIENT_STATE_FAILED) and fReadAEAD.Ready and
+     (Offset<fHandshakeSize) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   break;
+  end;
+
+ end;
+
+ if fState<>RNL_TLS13_CLIENT_STATE_FAILED then begin
+  Consume(fHandshake,fHandshakeSize,Offset);
+ end;
+
+end;
+
+procedure TRNLTLS13Client.HandleHandshakeMessage(const aMessageType:TRNLUInt8;
+                                                 const aMessage;const aMessageSize:TRNLSizeInt;
+                                                 const aBody;const aBodySize:TRNLSizeInt);
+begin
+ case fState of
+  RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_HELLO:begin
+   if aMessageType=TYPE_SERVER_HELLO then begin
+    HandleServerHello(aMessage,aMessageSize,aBody,aBodySize);
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  RNL_TLS13_CLIENT_STATE_AWAITING_ENCRYPTED_EXTENSIONS:begin
+   if aMessageType=TYPE_ENCRYPTED_EXTENSIONS then begin
+    if HandleEncryptedExtensions(aBody,aBodySize) then begin
+     fTranscript.Add(aMessage,aMessageSize);
+     fState:=RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE;
+    end;
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE:begin
+   if (aMessageType=TYPE_CERTIFICATE_REQUEST) and not fCertificateRequested then begin
+    if HandleCertificateRequest(aBody,aBodySize) then begin
+     fTranscript.Add(aMessage,aMessageSize);
+    end;
+   end else if aMessageType=TYPE_CERTIFICATE then begin
+    if HandleCertificate(aBody,aBodySize) then begin
+     fTranscript.Add(aMessage,aMessageSize);
+     fState:=RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE_VERIFY;
+    end;
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  RNL_TLS13_CLIENT_STATE_AWAITING_CERTIFICATE_VERIFY:begin
+   if aMessageType=TYPE_CERTIFICATE_VERIFY then begin
+    // The signature covers the transcript up to here and not including itself, which is why it
+    // goes in only after the check
+    if HandleCertificateVerify(aBody,aBodySize) then begin
+     fTranscript.Add(aMessage,aMessageSize);
+     fState:=RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_FINISHED;
+    end;
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  RNL_TLS13_CLIENT_STATE_AWAITING_SERVER_FINISHED:begin
+   if aMessageType=TYPE_FINISHED then begin
+    HandleServerFinished(aMessage,aMessageSize,aBody,aBodySize);
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  RNL_TLS13_CLIENT_STATE_ESTABLISHED:begin
+   if aMessageType=TYPE_NEW_SESSION_TICKET then begin
+    // Resumption is not something this client does, so a ticket is read past and forgotten
+   end else if aMessageType=TYPE_KEY_UPDATE then begin
+    HandleKeyUpdate(aBody,aBodySize);
+   end else begin
+    // Including a CertificateRequest: post-handshake authentication was never offered
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   end;
+  end;
+  else begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+  end;
+ end;
+end;
+
+function TRNLTLS13Client.HandleServerHello(const aMessage;const aMessageSize:TRNLSizeInt;
+                                           const aBody;const aBodySize:TRNLSizeInt):boolean;
+var ServerHello:TRNLDTLS13ServerHello;
+    Descriptor:TRNLHashDescriptor;
+    Shared:array[0..TRNLP256.ElementSize-1] of TRNLUInt8;
+    SharedKey:TRNLKey;
+    Hash:array[0..TRNLTLS13Transcript.MaximumHashSize-1] of TRNLUInt8;
+begin
+
+ result:=false;
+
+ if not ServerHello.Parse(aBody,aBodySize) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+
+ // A server which only speaks 1.2 answers with a 1.2 ServerHello, which has no supported_versions.
+ // RFC 8446 section 4.2.1 lets the client answer that with protocol_version.
+ if not ServerHello.HasSupportedVersions then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_VERSION,ALERT_PROTOCOL_VERSION);
+  exit;
+ end;
+ // And one which names anything but 1.3 in it names something that was never offered
+ if (ServerHello.LegacyVersion<>TRNLTLS13ClientHello.VERSION_TLS12) or
+    (ServerHello.SelectedVersion<>TRNLTLS13ClientHello.VERSION_TLS13) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_VERSION,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ // Section 4.1.3: the session id has to come back as it went out
+ if (ServerHello.LegacySessionIDEchoSize<>SizeOf(fLegacySessionID)) or
+    not TRNLMemory.SecureIsEqual(ServerHello.LegacySessionIDEcho,fLegacySessionID,
+                                 SizeOf(fLegacySessionID)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ if (not TRNLTLS13CipherSuite.Supported(ServerHello.CipherSuite)) or
+    (ServerHello.LegacyCompressionMethod<>0) or
+    (fHelloRetried and (ServerHello.CipherSuite<>fRetryCipherSuite)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ // Section 4.2: an extension in the answer which was not in the question
+ if ServerHello.HasOtherExtensions or (ServerHello.HasCookie and not ServerHello.IsHelloRetryRequest) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_UNSUPPORTED_EXTENSION);
+  exit;
+ end;
+
+ Descriptor:=TRNLTLS13CipherSuite.Descriptor(ServerHello.CipherSuite);
+
+ if ServerHello.IsHelloRetryRequest then begin
+  if fHelloRetried then begin
+   // Section 4.1.4: a second one is fatal
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
+   exit;
+  end;
+  // A share for both groups this client knows went out already, so a retry which asks for a group
+  // asks either for one it was given - forbidden by section 4.1.4 - or for one this client cannot do.
+  // What is left to retry with is a cookie, and a retry with nothing in it changes nothing, which the
+  // same section makes illegal as well.
+  if ServerHello.HasKeyShare then begin
+   if (ServerHello.KeyShareGroup=TRNLDTLS13ClientHello.GROUP_X25519) or
+      (ServerHello.KeyShareGroup=TRNLDTLS13ClientHello.GROUP_SECP256R1) then begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+   end else begin
+    Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
+   end;
+   exit;
+  end;
+  if not ServerHello.HasCookie then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+   exit;
+  end;
+  if not fTranscript.Initialize(Descriptor) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+   exit;
+  end;
+  fTranscript.Restart(fClientHello[0],fClientHelloSize);
+  fTranscript.Add(aMessage,aMessageSize);
+  fHelloRetried:=true;
+  fRetryCipherSuite:=ServerHello.CipherSuite;
+  if not (SendChangeCipherSpecOnce and SendClientHello(ServerHello.Cookie[0],ServerHello.CookieSize)) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+   exit;
+  end;
+  fTranscript.Add(fClientHello[0],fClientHelloSize);
+  result:=true;
+  exit;
+ end;
+
+ if not fHelloRetried then begin
+  if not fTranscript.Initialize(Descriptor) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+   exit;
+  end;
+  fTranscript.Add(fClientHello[0],fClientHelloSize);
+ end;
+ fTranscript.Add(aMessage,aMessageSize);
+ fCipherSuite:=ServerHello.CipherSuite;
+ fHashSize:=Descriptor.HashSize;
+
+ if not (ServerHello.HasKeyShare and fKeySchedule.Initialize(Descriptor)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+
+ if ServerHello.KeyShareGroup=TRNLDTLS13ClientHello.GROUP_X25519 then begin
+  if (ServerHello.KeyShareSize<>SizeOf(TRNLKey)) or
+     not TRNLX25519.GenerateSharedSecretKey(SharedKey,
+                                            PRNLKey(TRNLPointer(@ServerHello.KeyShare[0]))^,
+                                            fX25519PrivateKey) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
+   exit;
+  end;
+  result:=fKeySchedule.DeriveHandshakeSecret(SharedKey,TRNLSizeUInt(SizeOf(TRNLKey)));
+  FillChar(SharedKey,SizeOf(TRNLKey),#0);
+ end else if ServerHello.KeyShareGroup=TRNLDTLS13ClientHello.GROUP_SECP256R1 then begin
+  if not TRNLP256.SharedSecret(Shared,fSecp256r1PrivateKey,
+                               ServerHello.KeyShare[0],
+                               TRNLSizeUInt(ServerHello.KeyShareSize)) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
+   exit;
+  end;
+  result:=fKeySchedule.DeriveHandshakeSecret(Shared,TRNLSizeUInt(TRNLP256.ElementSize));
+  FillChar(Shared,SizeOf(Shared),#0);
+ end else begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+
+ // The ephemeral keys have done their one job
+ FillChar(fX25519PrivateKey,SizeOf(TRNLKey),#0);
+ FillChar(fSecp256r1PrivateKey,SizeOf(fSecp256r1PrivateKey),#0);
+
+ fTranscript.Snapshot(Hash);
+ if not (result and
+         fKeySchedule.DeriveHandshakeTrafficSecrets(Hash,fHashSize) and
+         fReadAEAD.Initialize(fCipherSuite,fKeySchedule.ServerHandshakeTrafficSecret,fHashSize) and
+         fWriteAEAD.Initialize(fCipherSuite,fKeySchedule.ClientHandshakeTrafficSecret,fHashSize)) then begin
+  result:=false;
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+
+ fState:=RNL_TLS13_CLIENT_STATE_AWAITING_ENCRYPTED_EXTENSIONS;
+ result:=true;
+
+end;
+
+function TRNLTLS13Client.HandleEncryptedExtensions(const aBody;const aBodySize:TRNLSizeInt):boolean;
+var Extensions:TRNLTLS13EncryptedExtensions;
+begin
+ result:=false;
+ if not Extensions.Parse(aBody,aBodySize) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ if Extensions.HasOtherExtensions or (Extensions.HasProtocol and (length(fProtocols)=0)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_UNSUPPORTED_EXTENSION);
+  exit;
+ end;
+ // RFC 7301 section 3.2: the server picks from the client's list, and only from it
+ if Extensions.HasProtocol and not TRNLTLS13ClientHello.OffersProtocol(fProtocols,Extensions.Protocol) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ fProtocol:=Extensions.Protocol;
+ result:=true;
+end;
+
+function TRNLTLS13Client.HandleCertificateRequest(const aBody;const aBodySize:TRNLSizeInt):boolean;
+var Reader:TRNLTLSReader;
+    Data:PRNLUInt8Array;
+    Size,ExtensionsSize:TRNLSizeInt;
+    Extensions:PRNLUInt8Array;
+begin
+ // RFC 8446 section 4.3.2. This client has no certificate to present, and says so with an empty one
+ // after the server's Finished - only the context has to be kept for that.
+ result:=false;
+ Reader.Initialize(aBody,aBodySize);
+ if not (Reader.ReadVector8(Data,Size) and
+         Reader.ReadVector16(Extensions,ExtensionsSize) and
+         Reader.AtEnd and (ExtensionsSize>0)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ fCertificateRequestContextSize:=Size;
+ SetLength(fCertificateRequestContext,Size+1);
+ if Size>0 then begin
+  Move(Data^[0],fCertificateRequestContext[0],Size);
+ end;
+ fCertificateRequested:=true;
+ result:=true;
+end;
+
+function TRNLTLS13Client.HandleCertificate(const aBody;const aBodySize:TRNLSizeInt):boolean;
+var Certificate:TRNLDTLS13Certificate;
+begin
+ result:=false;
+ fCertificateVerdict:=RNL_X509_VERDICT_MALFORMED;
+ // Kept, because the leaf below is a set of windows into these bytes and the CertificateVerify after
+ // it needs the key
+ SetLength(fCertificateMessage,aBodySize+1);
+ Move(aBody,fCertificateMessage[0],aBodySize);
+ if not Certificate.Parse(fCertificateMessage[0],aBodySize) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_BAD_CERTIFICATE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ fCertificateVerdict:=fVerification.VerifyLeaf(Certificate.Chain,Certificate.ChainLength,
+                                               fLeafCertificate);
+ if fCertificateVerdict<>RNL_X509_VERDICT_ACCEPTED then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_BAD_CERTIFICATE,ALERT_BAD_CERTIFICATE);
+  exit;
+ end;
+ result:=true;
+end;
+
+function TRNLTLS13Client.HandleCertificateVerify(const aBody;const aBodySize:TRNLSizeInt):boolean;
+var Verify:TRNLDTLS13CertificateVerify;
+    Hash:array[0..TRNLTLS13Transcript.MaximumHashSize-1] of TRNLUInt8;
+begin
+ result:=false;
+ if not Verify.Parse(aBody,aBodySize) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ // Only what was offered, and of what was offered not the PKCS#1 v1.5 schemes, which RFC 8446
+ // section 4.4.3 rules out of the CertificateVerify however they got into the list
+ if not ((Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_ECDSA_SECP256R1_SHA256) or
+         (Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_ECDSA_SECP384R1_SHA384) or
+         (Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA256) or
+         (Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA384) or
+         (Verify.Algorithm=TRNLDTLS13ClientHello.SIGNATURE_RSA_PSS_RSAE_SHA512)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_BAD_KEY_EXCHANGE_SIGNATURE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ fTranscript.Snapshot(Hash);
+ if not Verify.VerifyWith(fLeafCertificate,Hash,fHashSize,TRNLX509.MinimumRSAModulusBits) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_BAD_KEY_EXCHANGE_SIGNATURE,ALERT_DECRYPT_ERROR);
+  exit;
+ end;
+ result:=true;
+end;
+
+function TRNLTLS13Client.HandleServerFinished(const aMessage;const aMessageSize:TRNLSizeInt;
+                                              const aBody;const aBodySize:TRNLSizeInt):boolean;
+var Hash,Expected,VerifyData:array[0..TRNLTLS13Transcript.MaximumHashSize-1] of TRNLUInt8;
+    EmptyCertificate:array[0..255+1+3] of TRNLUInt8;
+    Descriptor:TRNLHashDescriptor;
+begin
+
+ result:=false;
+ Descriptor:=TRNLTLS13CipherSuite.Descriptor(fCipherSuite);
+
+ if aBodySize<>fHashSize then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  exit;
+ end;
+ fTranscript.Snapshot(Hash);
+ if not TRNLDTLS13KeySchedule.ComputeVerifyData(Descriptor,Expected,
+                                                fKeySchedule.ServerHandshakeTrafficSecret,
+                                                TRNLSizeUInt(fHashSize),
+                                                Hash,TRNLSizeUInt(fHashSize)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+ if not TRNLMemory.SecureIsEqual(Expected,aBody,fHashSize) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_BAD_FINISHED,ALERT_DECRYPT_ERROR);
+  exit;
+ end;
+
+ // The application secrets come from the transcript through the server's Finished, and the client's
+ // own Finished is not in it
+ fTranscript.Add(aMessage,aMessageSize);
+ fTranscript.Snapshot(Hash);
+ if not (fKeySchedule.DeriveMasterSecret and
+         fKeySchedule.DeriveApplicationTrafficSecrets(Hash,fHashSize)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+
+ // The client's flight, still under its handshake keys: the change_cipher_spec of appendix D.4, an
+ // empty Certificate if one was asked for, and Finished
+ if not SendChangeCipherSpecOnce then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+ if fCertificateRequested then begin
+  EmptyCertificate[0]:=TRNLUInt8(fCertificateRequestContextSize);
+  if fCertificateRequestContextSize>0 then begin
+   Move(fCertificateRequestContext[0],EmptyCertificate[1],fCertificateRequestContextSize);
+  end;
+  EmptyCertificate[1+fCertificateRequestContextSize]:=0;
+  EmptyCertificate[2+fCertificateRequestContextSize]:=0;
+  EmptyCertificate[3+fCertificateRequestContextSize]:=0;
+  if not QueueHandshakeMessage(TYPE_CERTIFICATE,EmptyCertificate,4+fCertificateRequestContextSize,
+                               true,true) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+   exit;
+  end;
+ end;
+ fTranscript.Snapshot(Hash);
+ if not (TRNLDTLS13KeySchedule.ComputeVerifyData(Descriptor,VerifyData,
+                                                 fKeySchedule.ClientHandshakeTrafficSecret,
+                                                 TRNLSizeUInt(fHashSize),
+                                                 Hash,TRNLSizeUInt(fHashSize)) and
+         QueueHandshakeMessage(TYPE_FINISHED,VerifyData,fHashSize,true,true)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+
+ // And from here on both directions under the application secrets
+ if not (fWriteAEAD.Initialize(fCipherSuite,fKeySchedule.ClientApplicationTrafficSecret,fHashSize) and
+         fReadAEAD.Initialize(fCipherSuite,fKeySchedule.ServerApplicationTrafficSecret,fHashSize)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+ FillChar(fKeySchedule.ClientHandshakeTrafficSecret,SizeOf(fKeySchedule.ClientHandshakeTrafficSecret),#0);
+ FillChar(fKeySchedule.ServerHandshakeTrafficSecret,SizeOf(fKeySchedule.ServerHandshakeTrafficSecret),#0);
+ FillChar(fKeySchedule.HandshakeSecret,SizeOf(fKeySchedule.HandshakeSecret),#0);
+
+ fState:=RNL_TLS13_CLIENT_STATE_ESTABLISHED;
+ result:=true;
+
+end;
+
+function TRNLTLS13Client.NextTrafficSecret(var aSecret):boolean;
+var Next:array[0..TRNLDTLS13KeySchedule.MaximumSecretSize-1] of TRNLUInt8;
+    Nothing:TRNLUInt8;
+begin
+ // application_traffic_secret_N+1 = HKDF-Expand-Label(application_traffic_secret_N, "traffic upd",
+ // "", Hash.length), RFC 8446 section 7.2
+ Nothing:=0;
+ result:=TRNLTLS13KeySchedule.ExpandLabel(TRNLTLS13CipherSuite.Descriptor(fCipherSuite),Next,fHashSize,
+                                          aSecret,fHashSize,'traffic upd',Nothing,0);
+ if result then begin
+  Move(Next,aSecret,fHashSize);
+ end;
+ FillChar(Next,SizeOf(Next),#0);
+end;
+
+function TRNLTLS13Client.HandleKeyUpdate(const aBody;const aBodySize:TRNLSizeInt):boolean;
+var NotRequested:TRNLUInt8;
+begin
+ result:=false;
+ // update_not_requested(0) or update_requested(1), and nothing else, section 4.6.3
+ if (aBodySize<>1) or (PRNLUInt8Array(@aBody)^[0]>1) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
+  exit;
+ end;
+ if not (NextTrafficSecret(fKeySchedule.ServerApplicationTrafficSecret) and
+         fReadAEAD.Initialize(fCipherSuite,fKeySchedule.ServerApplicationTrafficSecret,fHashSize)) then begin
+  Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  exit;
+ end;
+ inc(fCountKeyUpdatesReceived);
+ if PRNLUInt8Array(@aBody)^[0]=1 then begin
+  // Answered under the old keys, and only then are they replaced - the peer reads the answer with
+  // the keys it still has for this direction
+  NotRequested:=0;
+  if not (QueueHandshakeMessage(TYPE_KEY_UPDATE,NotRequested,1,true,false) and
+          NextTrafficSecret(fKeySchedule.ClientApplicationTrafficSecret) and
+          fWriteAEAD.Initialize(fCipherSuite,fKeySchedule.ClientApplicationTrafficSecret,fHashSize)) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+   exit;
+  end;
+ end;
+ result:=true;
+end;
+
+function TRNLTLS13Client.PopOutgoing(out aData;const aMaximumDataSize:TRNLSizeInt):TRNLSizeInt;
+begin
+ result:=fOutgoingSize;
+ if result>aMaximumDataSize then begin
+  result:=aMaximumDataSize;
+ end;
+ if result>0 then begin
+  Move(fOutgoing[0],aData,result);
+  Consume(fOutgoing,fOutgoingSize,result);
+ end else begin
+  result:=0;
+ end;
+end;
+
+function TRNLTLS13Client.OutgoingSize:TRNLSizeInt;
+begin
+ result:=fOutgoingSize;
+end;
+
+function TRNLTLS13Client.Send(const aData;const aDataSize:TRNLSizeInt):boolean;
+begin
+ // After the peer's close_notify this side may still send: TLS 1.3 closes each direction on its own
+ result:=((fState=RNL_TLS13_CLIENT_STATE_ESTABLISHED) or (fState=RNL_TLS13_CLIENT_STATE_CLOSED)) and
+         (not fSentCloseNotify) and (aDataSize>=0);
+ if result and (aDataSize>0) then begin
+  result:=QueueProtectedRecord(TRNLTLS13Record.CONTENT_TYPE_APPLICATION_DATA,aData,aDataSize);
+ end;
+end;
+
+function TRNLTLS13Client.PopApplicationData(out aData;const aMaximumDataSize:TRNLSizeInt):TRNLSizeInt;
+begin
+ result:=fReceivedSize-fReceivedHead;
+ if result>aMaximumDataSize then begin
+  result:=aMaximumDataSize;
+ end;
+ if result>0 then begin
+  Move(fReceived[fReceivedHead],aData,result);
+  inc(fReceivedHead,result);
+  if fReceivedHead>=fReceivedSize then begin
+   fReceivedHead:=0;
+   fReceivedSize:=0;
+  end;
+ end else begin
+  result:=0;
+ end;
+end;
+
+function TRNLTLS13Client.ApplicationDataSize:TRNLSizeInt;
+begin
+ result:=fReceivedSize-fReceivedHead;
+end;
+
+procedure TRNLTLS13Client.Close;
+begin
+ if ((fState=RNL_TLS13_CLIENT_STATE_ESTABLISHED) or (fState=RNL_TLS13_CLIENT_STATE_CLOSED)) and
+    not fSentCloseNotify then begin
+  fSentCloseNotify:=true;
+  QueueAlert(ALERT_LEVEL_WARNING,ALERT_CLOSE_NOTIFY);
+ end;
+end;
+
+
 function TRNLDTLS13Client.Send(const aData;const aDataSize:TRNLSizeInt):boolean;
 var Datagram:array[0..MaximumDatagramSize-1] of TRNLUInt8;
     DatagramSize:TRNLSizeUInt;
@@ -25263,6 +29983,14 @@ begin
  fLeafCertificate.SubjectSize:=0;
  fLeafCertificate.SubjectAlternativeNames:=nil;
  fLeafCertificate.SubjectAlternativeNamesSize:=0;
+ // The RSA fields are windows into the same chain buffer, and an RSA key is no use to this
+ // client's ECDSA-only CertificateVerify anyway
+ fLeafCertificate.RSAModulus:=nil;
+ fLeafCertificate.RSAModulusSize:=0;
+ fLeafCertificate.RSAExponent:=nil;
+ fLeafCertificate.RSAExponentSize:=0;
+ fLeafCertificate.RSASignature:=nil;
+ fLeafCertificate.RSASignatureSize:=0;
 
  result:=true;
 
@@ -26658,6 +31386,14 @@ begin
  fLeafCertificate.SubjectSize:=0;
  fLeafCertificate.SubjectAlternativeNames:=nil;
  fLeafCertificate.SubjectAlternativeNamesSize:=0;
+ // The RSA fields are windows into the same chain buffer, and an RSA key is no use to this
+ // client's ECDSA-only CertificateVerify anyway
+ fLeafCertificate.RSAModulus:=nil;
+ fLeafCertificate.RSAModulusSize:=0;
+ fLeafCertificate.RSAExponent:=nil;
+ fLeafCertificate.RSAExponentSize:=0;
+ fLeafCertificate.RSASignature:=nil;
+ fLeafCertificate.RSASignatureSize:=0;
 
  result:=true;
 
@@ -27844,6 +32580,1150 @@ begin
   FillChar(ComputedTag,SizeOf(ComputedTag),#0);
   FillChar(Context,SizeOf(TRNLChaCha20Context),#0);
  end;
+end;
+
+// The hardware path of TRNLAES and TRNLGHASH. Define RNLPurePascal to leave it out altogether, and
+// the bitsliced path is then the only one. On AArch64 it needs FreePascal, because Delphi's ARM
+// compilers have no inline assembler at all.
+{$if defined(CPUX64) and not defined(RNLPurePascal)}
+ {$define RNLAESNI}
+{$ifend}
+{$if defined(CPUAARCH64) and defined(fpc) and not defined(RNLPurePascal)}
+ {$define RNLARMV8CRYPTO}
+{$ifend}
+{$if defined(RNLAESNI) or defined(RNLARMV8CRYPTO)}
+ {$define RNLAESHARDWARE}
+{$ifend}
+
+// Set once at startup from CPUID, and never again: what a processor can do does not change while a
+// program runs. RNLAESHardwareInUse is the one which is read on every call.
+var RNLAESHardwareAvailable:boolean=false;
+    RNLAESHardwareInUse:boolean=false;
+
+{$if defined(RNLAESNI)}
+// CPUID leaf 1, ECX: bit 25 is AES-NI, bit 1 is PCLMULQDQ and bit 9 is SSSE3, which PSHUFB needs.
+// The hardware path uses all three, so it is all three or none.
+function RNLX86HasAESAndCarrylessMultiply:boolean; assembler; register;
+asm
+ push rbx
+ mov eax,1
+ cpuid
+ and ecx,$02000202
+ xor eax,eax
+ cmp ecx,$02000202
+ sete al
+ pop rbx
+end;
+
+// Four blocks through the cipher at once, from aInput to aOutput, which may be the same 64 bytes.
+// aRoundKeys is the schedule in the byte order FIPS 197 prints it, which is what AESENC takes.
+//
+// The instructions are written out as bytes, as the RDRAND ones further up are, so that neither
+// compiler has to know their mnemonics. Only xmm0 to xmm4 are touched, all of them volatile in both
+// calling conventions, so there is nothing to save.
+procedure RNLAESNIEncryptFourBlocks(const aRoundKeys;const aRounds:TRNLSizeInt;
+                                    const aInput;out aOutput); assembler; register; {$ifdef fpc}nostackframe;{$endif}
+asm
+{$ifndef fpc}
+ .noframe
+{$endif}
+{$ifdef Windows}
+ // Win64: rcx, rdx, r8, r9
+ mov r10,rcx
+ mov r11,rdx
+ mov rax,r8
+ mov rdx,r9
+{$else}
+ // System V: rdi, rsi, rdx, rcx
+ mov r10,rdi
+ mov r11,rsi
+ mov rax,rdx
+ mov rdx,rcx
+{$endif}
+ movdqu xmm0,[rax]
+ movdqu xmm1,[rax+16]
+ movdqu xmm2,[rax+32]
+ movdqu xmm3,[rax+48]
+ movdqu xmm4,[r10]
+ pxor xmm0,xmm4
+ pxor xmm1,xmm4
+ pxor xmm2,xmm4
+ pxor xmm3,xmm4
+ add r10,16
+ dec r11
+@Round:
+ movdqu xmm4,[r10]
+ db $66,$0f,$38,$dc,$c4 // aesenc xmm0,xmm4
+ db $66,$0f,$38,$dc,$cc // aesenc xmm1,xmm4
+ db $66,$0f,$38,$dc,$d4 // aesenc xmm2,xmm4
+ db $66,$0f,$38,$dc,$dc // aesenc xmm3,xmm4
+ add r10,16
+ dec r11
+ jnz @Round
+ movdqu xmm4,[r10]
+ db $66,$0f,$38,$dd,$c4 // aesenclast xmm0,xmm4
+ db $66,$0f,$38,$dd,$cc // aesenclast xmm1,xmm4
+ db $66,$0f,$38,$dd,$d4 // aesenclast xmm2,xmm4
+ db $66,$0f,$38,$dd,$dc // aesenclast xmm3,xmm4
+ movdqu [rdx],xmm0
+ movdqu [rdx+16],xmm1
+ movdqu [rdx+32],xmm2
+ movdqu [rdx+48],xmm3
+ pxor xmm0,xmm0
+ pxor xmm1,xmm1
+ pxor xmm2,xmm2
+ pxor xmm3,xmm3
+ pxor xmm4,xmm4
+end;
+
+// Y = (Y xor X) * H over aCountBlocks blocks of aData, all three in GCM's own big endian layout.
+//
+// This is the multiplication of Gueron and Kounavis, "Intel Carry-Less Multiplication Instruction and
+// its Usage for Computing the GCM Mode", section 5: the operands are byte reversed but not bit
+// reversed, so the 256 bit carry-less product comes out one bit short and is shifted back before
+// the reduction, which then runs in two phases of shifts against the reflected polynomial. Here it
+// is rearranged to make do with xmm0 to xmm5, because xmm6 and up are callee saved in Win64.
+//
+// The byte reversal mask is built in a register rather than loaded, so that there is no constant to
+// address in a way both compilers and every relocation model agree on.
+procedure RNLPCLMULGHASHBlocks(var aY;const aH;const aData;const aCountBlocks:TRNLSizeUInt); assembler; register; {$ifdef fpc}nostackframe;{$endif}
+asm
+{$ifndef fpc}
+ .noframe
+{$endif}
+{$ifdef Windows}
+ mov r10,rcx
+ mov r11,rdx
+ mov rax,r8
+ mov rcx,r9
+{$else}
+ mov r10,rdi
+ mov r11,rsi
+ mov rax,rdx
+{$endif}
+ test rcx,rcx
+ jz @Done
+ // xmm5 = 0f 0e .. 00, so that PSHUFB with it reverses all sixteen bytes
+ mov rdx,$08090a0b0c0d0e0f
+ movq xmm5,rdx
+ mov rdx,$0001020304050607
+ movq xmm4,rdx
+ punpcklqdq xmm5,xmm4
+ movdqu xmm1,[r11]
+ db $66,$0f,$38,$00,$cd // pshufb xmm1,xmm5
+ movdqu xmm3,[r10]
+ db $66,$0f,$38,$00,$dd // pshufb xmm3,xmm5
+@Block:
+ // a = Y xor X, b = H
+ movdqu xmm0,[rax]
+ db $66,$0f,$38,$00,$c5 // pshufb xmm0,xmm5
+ pxor xmm0,xmm3
+ // <xmm3:xmm2> = a*b by schoolbook, the two middle products folded in halves
+ movdqa xmm2,xmm0
+ db $66,$0f,$3a,$44,$d1,$00 // pclmulqdq xmm2,xmm1,$00
+ movdqa xmm3,xmm0
+ db $66,$0f,$3a,$44,$d9,$11 // pclmulqdq xmm3,xmm1,$11
+ movdqa xmm4,xmm0
+ db $66,$0f,$3a,$44,$e1,$10 // pclmulqdq xmm4,xmm1,$10
+ db $66,$0f,$3a,$44,$c1,$01 // pclmulqdq xmm0,xmm1,$01
+ pxor xmm4,xmm0
+ movdqa xmm0,xmm4
+ psrldq xmm4,8
+ pslldq xmm0,8
+ pxor xmm2,xmm0
+ pxor xmm3,xmm4
+ // The 256 bit product shifted left by one, across the four dwords and the two halves
+ movdqa xmm4,xmm2
+ movdqa xmm0,xmm3
+ pslld xmm2,1
+ pslld xmm3,1
+ psrld xmm4,31
+ psrld xmm0,31
+ movdqa xmm5,xmm4
+ pslldq xmm0,4
+ pslldq xmm4,4
+ psrldq xmm5,12
+ por xmm2,xmm4
+ por xmm3,xmm0
+ por xmm3,xmm5
+ // First phase of the reduction
+ movdqa xmm4,xmm2
+ movdqa xmm5,xmm2
+ movdqa xmm0,xmm2
+ pslld xmm4,31
+ pslld xmm5,30
+ pslld xmm0,25
+ pxor xmm4,xmm5
+ pxor xmm4,xmm0
+ movdqa xmm5,xmm4
+ pslldq xmm4,12
+ psrldq xmm5,4
+ pxor xmm2,xmm4
+ // Second phase, accumulated into what the first one carried over
+ movdqa xmm0,xmm2
+ psrld xmm0,1
+ pxor xmm5,xmm0
+ movdqa xmm0,xmm2
+ psrld xmm0,2
+ pxor xmm5,xmm0
+ movdqa xmm0,xmm2
+ psrld xmm0,7
+ pxor xmm5,xmm0
+ pxor xmm2,xmm5
+ pxor xmm3,xmm2
+ // The mask was used as scratch above and is rebuilt for the next block
+ mov rdx,$08090a0b0c0d0e0f
+ movq xmm5,rdx
+ mov rdx,$0001020304050607
+ movq xmm4,rdx
+ punpcklqdq xmm5,xmm4
+ add rax,16
+ dec rcx
+ jnz @Block
+ db $66,$0f,$38,$00,$dd // pshufb xmm3,xmm5
+ movdqu [r10],xmm3
+ pxor xmm0,xmm0
+ pxor xmm1,xmm1
+ pxor xmm2,xmm2
+ pxor xmm3,xmm3
+ pxor xmm4,xmm4
+@Done:
+end;
+{$ifend}
+
+{$if defined(RNLARMV8CRYPTO)}
+// The AES and PMULL instructions are optional in ARMv8.0, so the kernel is asked. On Linux and
+// Android that is AT_HWCAP in the auxiliary vector, read from /proc/self/auxv rather than through
+// getauxval so that it does not depend on which C library there is; Apple has never shipped an arm64
+// processor without them; on Windows the system says.
+function RNLARMv8HasAESAndPolynomialMultiply:boolean;
+{$if defined(Linux) or defined(Android)}
+const AT_NULL=0;
+      AT_HWCAP=16;
+      HWCAP_AES=TRNLUInt64(1) shl 3;
+      HWCAP_PMULL=TRNLUInt64(1) shl 4;
+var Handle:cint;
+    Entry:array[0..1] of TRNLUInt64;
+begin
+ result:=false;
+ Handle:=fpOpen('/proc/self/auxv',O_RDONLY);
+ if Handle>=0 then begin
+  try
+   while fpRead(Handle,Entry,SizeOf(Entry))=SizeOf(Entry) do begin
+    if Entry[0]=AT_NULL then begin
+     break;
+    end;
+    if Entry[0]=AT_HWCAP then begin
+     result:=(Entry[1] and (HWCAP_AES or HWCAP_PMULL))=(HWCAP_AES or HWCAP_PMULL);
+     break;
+    end;
+   end;
+  finally
+   fpClose(Handle);
+  end;
+ end;
+end;
+{$elseif defined(Darwin)}
+begin
+ result:=true;
+end;
+{$elseif defined(Windows)}
+const PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE=30;
+begin
+ result:=IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE);
+end;
+{$else}
+begin
+ result:=false;
+end;
+{$ifend}
+
+// Four blocks through the cipher, as RNLAESNIEncryptFourBlocks does on x86-64. AESE is AddRoundKey,
+// SubBytes and ShiftRows in one, so the round key goes in first and the last one is a plain XOR at
+// the end. The crypto instructions are written out as words because the assembler does not know all
+// of them; the encodings are those of the Arm Architecture Reference Manual, section C7.2.
+procedure RNLARMv8EncryptFourBlocks(const aRoundKeys;const aRounds:TRNLSizeInt;
+                                    const aInput;out aOutput); assembler; nostackframe;
+asm
+ // x0 round keys, x1 rounds, x2 input, x3 output
+ ld1 {v0.16b,v1.16b,v2.16b,v3.16b},[x2]
+ sub x1,x1,#1
+.LRound:
+ ld1 {v4.16b},[x0],#16
+ .long 0x4e284880 // aese v0.16b,v4.16b
+ .long 0x4e286800 // aesmc v0.16b,v0.16b
+ .long 0x4e284881 // aese v1.16b,v4.16b
+ .long 0x4e286821 // aesmc v1.16b,v1.16b
+ .long 0x4e284882 // aese v2.16b,v4.16b
+ .long 0x4e286842 // aesmc v2.16b,v2.16b
+ .long 0x4e284883 // aese v3.16b,v4.16b
+ .long 0x4e286863 // aesmc v3.16b,v3.16b
+ subs x1,x1,#1
+ b.ne .LRound
+ ld1 {v4.16b},[x0],#16
+ .long 0x4e284880 // aese v0.16b,v4.16b
+ .long 0x4e284881 // aese v1.16b,v4.16b
+ .long 0x4e284882 // aese v2.16b,v4.16b
+ .long 0x4e284883 // aese v3.16b,v4.16b
+ ld1 {v4.16b},[x0]
+ eor v0.16b,v0.16b,v4.16b
+ eor v1.16b,v1.16b,v4.16b
+ eor v2.16b,v2.16b,v4.16b
+ eor v3.16b,v3.16b,v4.16b
+ st1 {v0.16b,v1.16b,v2.16b,v3.16b},[x3]
+ movi v0.16b,#0
+ movi v1.16b,#0
+ movi v2.16b,#0
+ movi v3.16b,#0
+ movi v4.16b,#0
+end;
+
+// Y = (Y xor X) * H, as RNLPCLMULGHASHBlocks does, but by another route. RBIT reverses the bits of
+// every byte, which turns GCM's bit order - x^0 at the top of the first byte - into the plain one,
+// x^i at bit i of the little endian 128 bit number. From there it is an ordinary carry-less
+// product, four PMULLs, and a reduction modulo x^128+x^7+x^2+x+1 by multiplying the top half with
+// 0x87 twice, the second time for the seven bits the first one pushed past 128.
+//
+// v0 to v7 and v16 to v31 are caller saved, so nothing needs keeping.
+procedure RNLPMULLGHASHBlocks(var aY;const aH;const aData;const aCountBlocks:TRNLSizeUInt); assembler; nostackframe;
+asm
+ // x0 Y, x1 H, x2 data, x3 count
+ cbz x3,.LDone
+ ld1 {v0.16b},[x0]
+ ld1 {v1.16b},[x1]
+ rbit v0.16b,v0.16b
+ rbit v1.16b,v1.16b
+ // v6 = H with its halves swapped, for the two cross products
+ ext v6.16b,v1.16b,v1.16b,#8
+ mov x9,#0x87
+ dup v7.2d,x9
+ movi v31.16b,#0
+.LBlock:
+ ld1 {v2.16b},[x2],#16
+ rbit v2.16b,v2.16b
+ eor v0.16b,v0.16b,v2.16b
+ .long 0x0ee1e003 // pmull v3.1q,v0.1d,v1.1d     a0*h0
+ .long 0x4ee1e004 // pmull2 v4.1q,v0.2d,v1.2d    a1*h1
+ .long 0x0ee6e005 // pmull v5.1q,v0.1d,v6.1d     a0*h1
+ .long 0x4ee6e010 // pmull2 v16.1q,v0.2d,v6.2d   a1*h0
+ eor v5.16b,v5.16b,v16.16b
+ // The middle product straddles the two halves: its low half goes up into the low product's
+ // top, its high half into the high product's bottom
+ ext v16.16b,v31.16b,v5.16b,#8
+ eor v3.16b,v3.16b,v16.16b
+ ext v16.16b,v5.16b,v31.16b,#8
+ eor v4.16b,v4.16b,v16.16b
+ // high * 0x87, both halves of high at once
+ .long 0x0ee7e085 // pmull v5.1q,v4.1d,v7.1d     h0*0x87
+ .long 0x4ee7e090 // pmull2 v16.1q,v4.2d,v7.2d   h1*0x87
+ ext v17.16b,v31.16b,v16.16b,#8
+ eor v5.16b,v5.16b,v17.16b
+ eor v3.16b,v3.16b,v5.16b
+ // what h1*0x87 put above bit 127 goes round once more
+ ext v17.16b,v16.16b,v31.16b,#8
+ .long 0x0ee7e231 // pmull v17.1q,v17.1d,v7.1d
+ eor v0.16b,v3.16b,v17.16b
+ subs x3,x3,#1
+ b.ne .LBlock
+ rbit v0.16b,v0.16b
+ st1 {v0.16b},[x0]
+ movi v0.16b,#0
+ movi v1.16b,#0
+ movi v2.16b,#0
+ movi v3.16b,#0
+ movi v4.16b,#0
+ movi v5.16b,#0
+ movi v6.16b,#0
+ movi v16.16b,#0
+ movi v17.16b,#0
+.LDone:
+end;
+{$ifend}
+
+procedure InitializeAESHardware;
+begin
+{$if defined(RNLAESNI)}
+ RNLAESHardwareAvailable:=RNLX86HasAESAndCarrylessMultiply;
+{$elseif defined(RNLARMV8CRYPTO)}
+ RNLAESHardwareAvailable:=RNLARMv8HasAESAndPolynomialMultiply;
+{$else}
+ RNLAESHardwareAvailable:=false;
+{$ifend}
+ RNLAESHardwareInUse:=RNLAESHardwareAvailable;
+end;
+
+class function TRNLAES.HardwareAvailable:boolean;
+begin
+ result:=RNLAESHardwareAvailable;
+end;
+
+class function TRNLAES.HardwareInUse:boolean;
+begin
+ result:=RNLAESHardwareInUse;
+end;
+
+class procedure TRNLAES.UseHardware(const aUse:boolean);
+begin
+ RNLAESHardwareInUse:=aUse and RNLAESHardwareAvailable;
+end;
+
+class procedure TRNLAES.Substitute(var aState:TRNLAESBitslicedState);
+var x0,x1,x2,x3,x4,x5,x6,x7:TRNLUInt64;
+    y1,y2,y3,y4,y5,y6,y7,y8,y9,y10,y11,y12,y13,y14,y15,y16,y17,y18,y19,y20,y21:TRNLUInt64;
+    z0,z1,z2,z3,z4,z5,z6,z7,z8,z9,z10,z11,z12,z13,z14,z15,z16,z17:TRNLUInt64;
+    t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15,t16,t17,t18,t19:TRNLUInt64;
+    t20,t21,t22,t23,t24,t25,t26,t27,t28,t29,t30,t31,t32,t33,t34,t35,t36,t37,t38,t39:TRNLUInt64;
+    t40,t41,t42,t43,t44,t45,t46,t47,t48,t49,t50,t51,t52,t53,t54,t55,t56,t57,t58,t59:TRNLUInt64;
+    t60,t61,t62,t63,t64,t65,t66,t67:TRNLUInt64;
+    s0,s1,s2,s3,s4,s5,s6,s7:TRNLUInt64;
+begin
+
+ // Boyar and Peralta, "A new combinational logic minimization technique with applications to
+ // cryptology", eprint 2009/191. They number inputs and outputs from the top bit down, so x0 is bit
+ // seven and s7 is bit zero - the reverse of the state, which keeps bit i in word i.
+ x0:=aState[7];
+ x1:=aState[6];
+ x2:=aState[5];
+ x3:=aState[4];
+ x4:=aState[3];
+ x5:=aState[2];
+ x6:=aState[1];
+ x7:=aState[0];
+
+ // The linear layer on the way in
+ y14:=x3 xor x5;
+ y13:=x0 xor x6;
+ y9:=x0 xor x3;
+ y8:=x0 xor x5;
+ t0:=x1 xor x2;
+ y1:=t0 xor x7;
+ y4:=y1 xor x3;
+ y12:=y13 xor y14;
+ y2:=y1 xor x0;
+ y5:=y1 xor x6;
+ y3:=y5 xor y8;
+ t1:=x4 xor y12;
+ y15:=t1 xor x5;
+ y20:=t1 xor x1;
+ y6:=y15 xor x7;
+ y10:=y15 xor t0;
+ y11:=y20 xor y9;
+ y7:=x7 xor y11;
+ y17:=y10 xor y11;
+ y19:=y10 xor y8;
+ y16:=t0 xor y11;
+ y21:=y13 xor y16;
+ y18:=x0 xor y16;
+
+ // The inversion in GF(2^8), which is the only part that is not linear
+ t2:=y12 and y15;
+ t3:=y3 and y6;
+ t4:=t3 xor t2;
+ t5:=y4 and x7;
+ t6:=t5 xor t2;
+ t7:=y13 and y16;
+ t8:=y5 and y1;
+ t9:=t8 xor t7;
+ t10:=y2 and y7;
+ t11:=t10 xor t7;
+ t12:=y9 and y11;
+ t13:=y14 and y17;
+ t14:=t13 xor t12;
+ t15:=y8 and y10;
+ t16:=t15 xor t12;
+ t17:=t4 xor t14;
+ t18:=t6 xor t16;
+ t19:=t9 xor t14;
+ t20:=t11 xor t16;
+ t21:=t17 xor y20;
+ t22:=t18 xor y19;
+ t23:=t19 xor y21;
+ t24:=t20 xor y18;
+
+ t25:=t21 xor t22;
+ t26:=t21 and t23;
+ t27:=t24 xor t26;
+ t28:=t25 and t27;
+ t29:=t28 xor t22;
+ t30:=t23 xor t24;
+ t31:=t22 xor t26;
+ t32:=t31 and t30;
+ t33:=t32 xor t24;
+ t34:=t23 xor t33;
+ t35:=t27 xor t33;
+ t36:=t24 and t35;
+ t37:=t36 xor t34;
+ t38:=t27 xor t36;
+ t39:=t29 and t38;
+ t40:=t25 xor t39;
+
+ t41:=t40 xor t37;
+ t42:=t29 xor t33;
+ t43:=t29 xor t40;
+ t44:=t33 xor t37;
+ t45:=t42 xor t41;
+ z0:=t44 and y15;
+ z1:=t37 and y6;
+ z2:=t33 and x7;
+ z3:=t43 and y16;
+ z4:=t40 and y1;
+ z5:=t29 and y7;
+ z6:=t42 and y11;
+ z7:=t45 and y17;
+ z8:=t41 and y10;
+ z9:=t44 and y12;
+ z10:=t37 and y3;
+ z11:=t33 and y4;
+ z12:=t43 and y13;
+ z13:=t40 and y5;
+ z14:=t29 and y2;
+ z15:=t42 and y9;
+ z16:=t45 and y14;
+ z17:=t41 and y8;
+
+ // The linear layer on the way out, which also folds in the affine map of the S-box. The three
+ // NOTs are its constant 0x63, which has its bits exactly where s1, s2, s6 and s7 come out - s0 and
+ // s5 have no NOT because they pick up theirs from s3.
+ t46:=z15 xor z16;
+ t47:=z10 xor z11;
+ t48:=z5 xor z13;
+ t49:=z9 xor z10;
+ t50:=z2 xor z12;
+ t51:=z2 xor z5;
+ t52:=z7 xor z8;
+ t53:=z0 xor z3;
+ t54:=z6 xor z7;
+ t55:=z16 xor z17;
+ t56:=z12 xor t48;
+ t57:=t50 xor t53;
+ t58:=z4 xor t46;
+ t59:=z3 xor t54;
+ t60:=t46 xor t57;
+ t61:=z14 xor t57;
+ t62:=t52 xor t58;
+ t63:=t49 xor t58;
+ t64:=z4 xor t59;
+ t65:=t61 xor t62;
+ t66:=z1 xor t63;
+ s0:=t59 xor t63;
+ s6:=t56 xor not t62;
+ s7:=t48 xor not t60;
+ t67:=t64 xor t65;
+ s3:=t53 xor t66;
+ s4:=t51 xor t66;
+ s5:=t47 xor t65;
+ s1:=t64 xor not s3;
+ s2:=t55 xor not t67;
+
+ aState[7]:=s0;
+ aState[6]:=s1;
+ aState[5]:=s2;
+ aState[4]:=s3;
+ aState[3]:=s4;
+ aState[2]:=s5;
+ aState[1]:=s6;
+ aState[0]:=s7;
+
+end;
+
+class procedure TRNLAES.Orthogonalize(var aState:TRNLAESBitslicedState);
+ procedure Swap(var aX,aY:TRNLUInt64;const aLowMask,aHighMask:TRNLUInt64;const aShift:TRNLInt32);
+ var a,b:TRNLUInt64;
+ begin
+  a:=aX;
+  b:=aY;
+  aX:=(a and aLowMask) or ((b and aLowMask) shl aShift);
+  aY:=((a and aHighMask) shr aShift) or (b and aHighMask);
+ end;
+const Low1=TRNLUInt64($5555555555555555);
+      High1=TRNLUInt64($aaaaaaaaaaaaaaaa);
+      Low2=TRNLUInt64($3333333333333333);
+      High2=TRNLUInt64($cccccccccccccccc);
+      Low4=TRNLUInt64($0f0f0f0f0f0f0f0f);
+      High4=TRNLUInt64($f0f0f0f0f0f0f0f0);
+begin
+ // An 8x8 bit matrix transposition in three butterfly steps, done on all eight words at once
+ Swap(aState[0],aState[1],Low1,High1,1);
+ Swap(aState[2],aState[3],Low1,High1,1);
+ Swap(aState[4],aState[5],Low1,High1,1);
+ Swap(aState[6],aState[7],Low1,High1,1);
+ Swap(aState[0],aState[2],Low2,High2,2);
+ Swap(aState[1],aState[3],Low2,High2,2);
+ Swap(aState[4],aState[6],Low2,High2,2);
+ Swap(aState[5],aState[7],Low2,High2,2);
+ Swap(aState[0],aState[4],Low4,High4,4);
+ Swap(aState[1],aState[5],Low4,High4,4);
+ Swap(aState[2],aState[6],Low4,High4,4);
+ Swap(aState[3],aState[7],Low4,High4,4);
+end;
+
+class procedure TRNLAES.InterleaveIn(out aLow,aHigh:TRNLUInt64;const aWords);
+const Mask16=TRNLUInt64($0000ffff0000ffff);
+      Mask8=TRNLUInt64($00ff00ff00ff00ff);
+var x0,x1,x2,x3:TRNLUInt64;
+begin
+ // Spreads the four words of one block over two 64 bit words with a byte of space after every
+ // byte, then lets the second pair fill those spaces
+ x0:=PRNLUInt32Array(@aWords)^[0];
+ x1:=PRNLUInt32Array(@aWords)^[1];
+ x2:=PRNLUInt32Array(@aWords)^[2];
+ x3:=PRNLUInt32Array(@aWords)^[3];
+ x0:=(x0 or (x0 shl 16)) and Mask16;
+ x1:=(x1 or (x1 shl 16)) and Mask16;
+ x2:=(x2 or (x2 shl 16)) and Mask16;
+ x3:=(x3 or (x3 shl 16)) and Mask16;
+ x0:=(x0 or (x0 shl 8)) and Mask8;
+ x1:=(x1 or (x1 shl 8)) and Mask8;
+ x2:=(x2 or (x2 shl 8)) and Mask8;
+ x3:=(x3 or (x3 shl 8)) and Mask8;
+ aLow:=x0 or (x2 shl 8);
+ aHigh:=x1 or (x3 shl 8);
+end;
+
+class procedure TRNLAES.InterleaveOut(out aWords;const aLow,aHigh:TRNLUInt64);
+const Mask16=TRNLUInt64($0000ffff0000ffff);
+      Mask8=TRNLUInt64($00ff00ff00ff00ff);
+var x0,x1,x2,x3:TRNLUInt64;
+begin
+ x0:=aLow and Mask8;
+ x1:=aHigh and Mask8;
+ x2:=(aLow shr 8) and Mask8;
+ x3:=(aHigh shr 8) and Mask8;
+ x0:=(x0 or (x0 shr 8)) and Mask16;
+ x1:=(x1 or (x1 shr 8)) and Mask16;
+ x2:=(x2 or (x2 shr 8)) and Mask16;
+ x3:=(x3 or (x3 shr 8)) and Mask16;
+ PRNLUInt32Array(@aWords)^[0]:=TRNLUInt32(x0) or TRNLUInt32(x0 shr 16);
+ PRNLUInt32Array(@aWords)^[1]:=TRNLUInt32(x1) or TRNLUInt32(x1 shr 16);
+ PRNLUInt32Array(@aWords)^[2]:=TRNLUInt32(x2) or TRNLUInt32(x2 shr 16);
+ PRNLUInt32Array(@aWords)^[3]:=TRNLUInt32(x3) or TRNLUInt32(x3 shr 16);
+end;
+
+class function TRNLAES.SubstituteWord(const aWord:TRNLUInt32):TRNLUInt32;
+var State:TRNLAESBitslicedState;
+begin
+ FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
+ State[0]:=aWord;
+ Orthogonalize(State);
+ Substitute(State);
+ Orthogonalize(State);
+ result:=TRNLUInt32(State[0]);
+ FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
+end;
+
+class procedure TRNLAES.ShiftRows(var aState:TRNLAESBitslicedState);
+var Index:TRNLSizeInt;
+    Value:TRNLUInt64;
+begin
+ // Each word holds four columns of sixteen bits per block group, and the rows rotate within them
+ for Index:=0 to 7 do begin
+  Value:=aState[Index];
+  aState[Index]:=(Value and TRNLUInt64($000000000000ffff)) or
+                 ((Value and TRNLUInt64($00000000fff00000)) shr 4) or
+                 ((Value and TRNLUInt64($00000000000f0000)) shl 12) or
+                 ((Value and TRNLUInt64($0000ff0000000000)) shr 8) or
+                 ((Value and TRNLUInt64($000000ff00000000)) shl 8) or
+                 ((Value and TRNLUInt64($f000000000000000)) shr 12) or
+                 ((Value and TRNLUInt64($0fff000000000000)) shl 4);
+ end;
+end;
+
+class procedure TRNLAES.MixColumns(var aState:TRNLAESBitslicedState);
+ function SwapHalves(const aValue:TRNLUInt64):TRNLUInt64;
+ begin
+  result:=(aValue shl 32) or (aValue shr 32);
+ end;
+var q0,q1,q2,q3,q4,q5,q6,q7,r0,r1,r2,r3,r4,r5,r6,r7:TRNLUInt64;
+begin
+ q0:=aState[0];
+ q1:=aState[1];
+ q2:=aState[2];
+ q3:=aState[3];
+ q4:=aState[4];
+ q5:=aState[5];
+ q6:=aState[6];
+ q7:=aState[7];
+ // One row further on, which in this layout is sixteen bits further on
+ r0:=(q0 shr 16) or (q0 shl 48);
+ r1:=(q1 shr 16) or (q1 shl 48);
+ r2:=(q2 shr 16) or (q2 shl 48);
+ r3:=(q3 shr 16) or (q3 shl 48);
+ r4:=(q4 shr 16) or (q4 shl 48);
+ r5:=(q5 shr 16) or (q5 shl 48);
+ r6:=(q6 shr 16) or (q6 shl 48);
+ r7:=(q7 shr 16) or (q7 shl 48);
+ // Multiplication by x is a shift of the bit planes by one, and the top plane q7 folds back into
+ // planes 0, 1, 3 and 4 because the reduction polynomial is x^8+x^4+x^3+x+1
+ aState[0]:=q7 xor r7 xor r0 xor SwapHalves(q0 xor r0);
+ aState[1]:=q0 xor r0 xor q7 xor r7 xor r1 xor SwapHalves(q1 xor r1);
+ aState[2]:=q1 xor r1 xor r2 xor SwapHalves(q2 xor r2);
+ aState[3]:=q2 xor r2 xor q7 xor r7 xor r3 xor SwapHalves(q3 xor r3);
+ aState[4]:=q3 xor r3 xor q7 xor r7 xor r4 xor SwapHalves(q4 xor r4);
+ aState[5]:=q4 xor r4 xor r5 xor SwapHalves(q5 xor r5);
+ aState[6]:=q5 xor r5 xor r6 xor SwapHalves(q6 xor r6);
+ aState[7]:=q6 xor r6 xor r7 xor SwapHalves(q7 xor r7);
+end;
+
+procedure TRNLAES.EncryptBitsliced(var aState:TRNLAESBitslicedState);
+var Round,Index:TRNLSizeInt;
+begin
+ for Index:=0 to 7 do begin
+  aState[Index]:=aState[Index] xor fBitslicedRoundKeys[Index];
+ end;
+ for Round:=1 to fRounds-1 do begin
+  Substitute(aState);
+  ShiftRows(aState);
+  MixColumns(aState);
+  for Index:=0 to 7 do begin
+   aState[Index]:=aState[Index] xor fBitslicedRoundKeys[(Round shl 3)+Index];
+  end;
+ end;
+ // The last round has no MixColumns, FIPS 197 section 5.1
+ Substitute(aState);
+ ShiftRows(aState);
+ for Index:=0 to 7 do begin
+  aState[Index]:=aState[Index] xor fBitslicedRoundKeys[(fRounds shl 3)+Index];
+ end;
+end;
+
+procedure TRNLAES.EncryptBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
+var Words:array[0..(ParallelBlocks*4)-1] of TRNLUInt32;
+    State:TRNLAESBitslicedState;
+    Index:TRNLSizeInt;
+begin
+ // All of the input is read before any of the output is written, so the two may be one buffer
+ FillChar(Words,SizeOf(Words),#0);
+ for Index:=0 to (aCountBlocks shl 2)-1 do begin
+  Words[Index]:=TRNLMemoryAccess.LoadLittleEndianUInt32(PRNLUInt8Array(@aInput)^[Index shl 2]);
+ end;
+ for Index:=0 to ParallelBlocks-1 do begin
+  InterleaveIn(State[Index],State[Index+4],Words[Index shl 2]);
+ end;
+ Orthogonalize(State);
+ EncryptBitsliced(State);
+ Orthogonalize(State);
+ for Index:=0 to ParallelBlocks-1 do begin
+  InterleaveOut(Words[Index shl 2],State[Index],State[Index+4]);
+ end;
+ for Index:=0 to (aCountBlocks shl 2)-1 do begin
+  TRNLMemoryAccess.StoreLittleEndianUInt32(PRNLUInt8Array(@aOutput)^[Index shl 2],Words[Index]);
+ end;
+ FillChar(Words,SizeOf(Words),#0);
+ FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
+end;
+
+function TRNLAES.Initialize(const aKey;const aKeySize:TRNLSizeInt):boolean;
+const RoundConstants:array[0..9] of TRNLUInt8=($01,$02,$04,$08,$10,$20,$40,$80,$1b,$36);
+      Plane0=TRNLUInt64($1111111111111111);
+      Plane1=TRNLUInt64($2222222222222222);
+      Plane2=TRNLUInt64($4444444444444444);
+      Plane3=TRNLUInt64($8888888888888888);
+var KeyWords,TotalWords,Index,WithinKey,RoundConstantIndex,Half,Base:TRNLSizeInt;
+    Temporary:TRNLUInt32;
+    Schedule:array[0..((MaximumRounds+1)*4)-1] of TRNLUInt32;
+    State:TRNLAESBitslicedState;
+    Compressed,x0,x1,x2,x3:TRNLUInt64;
+begin
+ FillChar(self,SizeOf(TRNLAES),#0);
+ case aKeySize of
+  16:begin
+   fRounds:=10;
+  end;
+  24:begin
+   fRounds:=12;
+  end;
+  32:begin
+   fRounds:=14;
+  end;
+  else begin
+   result:=false;
+   exit;
+  end;
+ end;
+
+ // FIPS 197 section 5.2, on words read little endian, so that RotWord is a rotation to the right
+ // and the round constant goes into the low byte
+ KeyWords:=aKeySize shr 2;
+ TotalWords:=(fRounds+1) shl 2;
+ for Index:=0 to KeyWords-1 do begin
+  Schedule[Index]:=TRNLMemoryAccess.LoadLittleEndianUInt32(PRNLUInt8Array(@aKey)^[Index shl 2]);
+ end;
+ Temporary:=Schedule[KeyWords-1];
+ WithinKey:=0;
+ RoundConstantIndex:=0;
+ for Index:=KeyWords to TotalWords-1 do begin
+  if WithinKey=0 then begin
+   Temporary:=(Temporary shl 24) or (Temporary shr 8);
+   Temporary:=SubstituteWord(Temporary) xor RoundConstants[RoundConstantIndex];
+  end else if (KeyWords>6) and (WithinKey=4) then begin
+   // Only AES-256 has this extra SubWord in the middle of every eight words
+   Temporary:=SubstituteWord(Temporary);
+  end;
+  Temporary:=Temporary xor Schedule[Index-KeyWords];
+  Schedule[Index]:=Temporary;
+  inc(WithinKey);
+  if WithinKey=KeyWords then begin
+   WithinKey:=0;
+   inc(RoundConstantIndex);
+  end;
+ end;
+
+ for Index:=0 to TotalWords-1 do begin
+  TRNLMemoryAccess.StoreLittleEndianUInt32(fRoundKeys[Index shl 2],Schedule[Index]);
+ end;
+
+ // The same round key for all four blocks, so it is interleaved once and copied into every slot
+ // before it is turned into bit planes. Each nibble of the planes then holds the same bit four
+ // times, which is what the masking and the multiplication by fifteen spread back out.
+ Index:=0;
+ while Index<TotalWords do begin
+  InterleaveIn(State[0],State[4],Schedule[Index]);
+  State[1]:=State[0];
+  State[2]:=State[0];
+  State[3]:=State[0];
+  State[5]:=State[4];
+  State[6]:=State[4];
+  State[7]:=State[4];
+  Orthogonalize(State);
+  for Half:=0 to 1 do begin
+   Compressed:=(State[(Half shl 2)+0] and Plane0) or
+               (State[(Half shl 2)+1] and Plane1) or
+               (State[(Half shl 2)+2] and Plane2) or
+               (State[(Half shl 2)+3] and Plane3);
+   x0:=Compressed and Plane0;
+   x1:=(Compressed and Plane1) shr 1;
+   x2:=(Compressed and Plane2) shr 2;
+   x3:=(Compressed and Plane3) shr 3;
+   Base:=((Index shr 2) shl 3)+(Half shl 2);
+   fBitslicedRoundKeys[Base+0]:=(x0 shl 4)-x0;
+   fBitslicedRoundKeys[Base+1]:=(x1 shl 4)-x1;
+   fBitslicedRoundKeys[Base+2]:=(x2 shl 4)-x2;
+   fBitslicedRoundKeys[Base+3]:=(x3 shl 4)-x3;
+  end;
+  inc(Index,4);
+ end;
+
+ FillChar(Schedule,SizeOf(Schedule),#0);
+ FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
+ Compressed:=0;
+ x0:=0;
+ x1:=0;
+ x2:=0;
+ x3:=0;
+ result:=true;
+end;
+
+procedure TRNLAES.Clear;
+begin
+ FillChar(self,SizeOf(TRNLAES),#0);
+end;
+
+procedure TRNLAES.EncryptBlocks(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
+{$if defined(RNLAESHARDWARE)}
+var Input,Output:array[0..(ParallelBlocks*BlockSize)-1] of TRNLUInt8;
+{$ifend}
+begin
+{$if defined(RNLAESHARDWARE)}
+ if RNLAESHardwareInUse then begin
+  if aCountBlocks=ParallelBlocks then begin
+{$if defined(RNLAESNI)}
+   RNLAESNIEncryptFourBlocks(fRoundKeys,fRounds,aInput,aOutput);
+{$else}
+   RNLARMv8EncryptFourBlocks(fRoundKeys,fRounds,aInput,aOutput);
+{$ifend}
+  end else begin
+   // Fewer than four go through a full batch, with zeros in the unused slots
+   FillChar(Input,SizeOf(Input),#0);
+   Move(aInput,Input[0],aCountBlocks*BlockSize);
+{$if defined(RNLAESNI)}
+   RNLAESNIEncryptFourBlocks(fRoundKeys,fRounds,Input,Output);
+{$else}
+   RNLARMv8EncryptFourBlocks(fRoundKeys,fRounds,Input,Output);
+{$ifend}
+   Move(Output[0],aOutput,aCountBlocks*BlockSize);
+   FillChar(Output,SizeOf(Output),#0);
+  end;
+  exit;
+ end;
+{$ifend}
+ EncryptBlocksPortable(aOutput,aInput,aCountBlocks);
+end;
+
+procedure TRNLAES.EncryptBlock(out aOutput;const aInput);
+begin
+ EncryptBlocks(aOutput,aInput,1);
+end;
+
+procedure TRNLAES.CounterMode(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aCounterBlock);
+var CounterBlocks,KeyStream:array[0..(ParallelBlocks*BlockSize)-1] of TRNLUInt8;
+    Counter:TRNLUInt32;
+    Offset,Remaining,ChunkSize,CountBlocks,Index:TRNLSizeUInt;
+begin
+ Counter:=TRNLMemoryAccess.LoadBigEndianUInt32(PRNLUInt8Array(@aCounterBlock)^[12]);
+ Offset:=0;
+ Remaining:=aSize;
+ while Remaining>0 do begin
+  if Remaining>=(ParallelBlocks*BlockSize) then begin
+   ChunkSize:=ParallelBlocks*BlockSize;
+  end else begin
+   ChunkSize:=Remaining;
+  end;
+  CountBlocks:=(ChunkSize+(BlockSize-1)) div BlockSize;
+  for Index:=0 to CountBlocks-1 do begin
+   Move(aCounterBlock,CounterBlocks[Index*BlockSize],BlockSize-4);
+   TRNLMemoryAccess.StoreBigEndianUInt32(CounterBlocks[(Index*BlockSize)+(BlockSize-4)],Counter);
+   // inc32: wraps within the last four bytes and never carries into the nonce in front of them
+   inc(Counter);
+  end;
+  EncryptBlocks(KeyStream,CounterBlocks,CountBlocks);
+  for Index:=0 to ChunkSize-1 do begin
+   PRNLUInt8Array(@aOutput)^[Offset+Index]:=PRNLUInt8Array(@aInput)^[Offset+Index] xor KeyStream[Index];
+  end;
+  inc(Offset,ChunkSize);
+  dec(Remaining,ChunkSize);
+ end;
+ TRNLMemoryAccess.StoreBigEndianUInt32(PRNLUInt8Array(@aCounterBlock)^[12],Counter);
+ FillChar(KeyStream,SizeOf(KeyStream),#0);
+end;
+
+class function TRNLGHASH.MultiplyWithHoles(const aX,aY:TRNLUInt64):TRNLUInt64;
+const Hole0=TRNLUInt64($1111111111111111);
+      Hole1=TRNLUInt64($2222222222222222);
+      Hole2=TRNLUInt64($4444444444444444);
+      Hole3=TRNLUInt64($8888888888888888);
+var x0,x1,x2,x3,y0,y1,y2,y3,z0,z1,z2,z3:TRNLUInt64;
+begin
+ // Each operand is split into four, every one with three zero bits after each bit that counts. In
+ // an integer product of two such, the sum that lands on any position has at most sixteen terms,
+ // so its carries reach no further than the next three bits - which are holes, and are masked
+ // away. What is left in the positions that count is the carry-less product.
+ x0:=aX and Hole0;
+ x1:=aX and Hole1;
+ x2:=aX and Hole2;
+ x3:=aX and Hole3;
+ y0:=aY and Hole0;
+ y1:=aY and Hole1;
+ y2:=aY and Hole2;
+ y3:=aY and Hole3;
+ z0:=(x0*y0) xor (x1*y3) xor (x2*y2) xor (x3*y1);
+ z1:=(x0*y1) xor (x1*y0) xor (x2*y3) xor (x3*y2);
+ z2:=(x0*y2) xor (x1*y1) xor (x2*y0) xor (x3*y3);
+ z3:=(x0*y3) xor (x1*y2) xor (x2*y1) xor (x3*y0);
+ result:=(z0 and Hole0) or (z1 and Hole1) or (z2 and Hole2) or (z3 and Hole3);
+end;
+
+class function TRNLGHASH.Reverse64(const aValue:TRNLUInt64):TRNLUInt64;
+var Value:TRNLUInt64;
+begin
+ Value:=aValue;
+ Value:=((Value and TRNLUInt64($5555555555555555)) shl 1) or ((Value shr 1) and TRNLUInt64($5555555555555555));
+ Value:=((Value and TRNLUInt64($3333333333333333)) shl 2) or ((Value shr 2) and TRNLUInt64($3333333333333333));
+ Value:=((Value and TRNLUInt64($0f0f0f0f0f0f0f0f)) shl 4) or ((Value shr 4) and TRNLUInt64($0f0f0f0f0f0f0f0f));
+ Value:=((Value and TRNLUInt64($00ff00ff00ff00ff)) shl 8) or ((Value shr 8) and TRNLUInt64($00ff00ff00ff00ff));
+ Value:=((Value and TRNLUInt64($0000ffff0000ffff)) shl 16) or ((Value shr 16) and TRNLUInt64($0000ffff0000ffff));
+ result:=(Value shl 32) or (Value shr 32);
+end;
+
+procedure TRNLGHASH.MultiplyByH;
+var h0r,h1r,h2,h2r,y0r,y1r,y2,y2r,z0,z1,z2,z0h,z1h,z2h,v0,v1,v2,v3:TRNLUInt64;
+begin
+
+ // GCM numbers its bits from the left, so a field element is a polynomial whose x^0 is the top bit
+ // of the first byte. The multiplier only yields the low 64 bits of a product; the high ones come
+ // from multiplying the bit reversed operands, whose low half is the reversed high half of the
+ // real one. Karatsuba makes three of each out of four.
+ h0r:=Reverse64(fH0);
+ h1r:=Reverse64(fH1);
+ h2:=fH0 xor fH1;
+ h2r:=h0r xor h1r;
+ y0r:=Reverse64(fY0);
+ y1r:=Reverse64(fY1);
+ y2:=fY0 xor fY1;
+ y2r:=y0r xor y1r;
+ z0:=MultiplyWithHoles(fY0,fH0);
+ z1:=MultiplyWithHoles(fY1,fH1);
+ z2:=MultiplyWithHoles(y2,h2);
+ z0h:=MultiplyWithHoles(y0r,h0r);
+ z1h:=MultiplyWithHoles(y1r,h1r);
+ z2h:=MultiplyWithHoles(y2r,h2r);
+ z2:=z2 xor z0 xor z1;
+ z2h:=z2h xor z0h xor z1h;
+ z0h:=Reverse64(z0h) shr 1;
+ z1h:=Reverse64(z1h) shr 1;
+ z2h:=Reverse64(z2h) shr 1;
+
+ // The 256 bit product, in four words from the bottom
+ v0:=z0;
+ v1:=z0h xor z2;
+ v2:=z1 xor z2h;
+ v3:=z1h;
+
+ // The product of two 128 bit reflected polynomials is one bit short of where it belongs
+ v3:=(v3 shl 1) or (v2 shr 63);
+ v2:=(v2 shl 1) or (v1 shr 63);
+ v1:=(v1 shl 1) or (v0 shr 63);
+ v0:=v0 shl 1;
+
+ // Reduction modulo x^128+x^7+x^2+x+1, in the reflected order
+ v2:=v2 xor v0 xor (v0 shr 1) xor (v0 shr 2) xor (v0 shr 7);
+ v1:=v1 xor (v0 shl 63) xor (v0 shl 62) xor (v0 shl 57);
+ v3:=v3 xor v1 xor (v1 shr 1) xor (v1 shr 2) xor (v1 shr 7);
+ v2:=v2 xor (v1 shl 63) xor (v1 shl 62) xor (v1 shl 57);
+
+ fY0:=v2;
+ fY1:=v3;
+
+end;
+
+procedure TRNLGHASH.Initialize(const aH);
+begin
+ fH1:=TRNLMemoryAccess.LoadBigEndianUInt64(PRNLUInt8Array(@aH)^[0]);
+ fH0:=TRNLMemoryAccess.LoadBigEndianUInt64(PRNLUInt8Array(@aH)^[8]);
+ fY1:=0;
+ fY0:=0;
+end;
+
+procedure TRNLGHASH.UpdateBlocks(const aData;const aCountBlocks:TRNLSizeUInt);
+var Index:TRNLSizeUInt;
+{$if defined(RNLAESHARDWARE)}
+    Y,H:array[0..15] of TRNLUInt8;
+{$ifend}
+begin
+{$if defined(RNLAESHARDWARE)}
+ if RNLAESHardwareInUse then begin
+  TRNLMemoryAccess.StoreBigEndianUInt64(Y[0],fY1);
+  TRNLMemoryAccess.StoreBigEndianUInt64(Y[8],fY0);
+  TRNLMemoryAccess.StoreBigEndianUInt64(H[0],fH1);
+  TRNLMemoryAccess.StoreBigEndianUInt64(H[8],fH0);
+{$if defined(RNLAESNI)}
+  RNLPCLMULGHASHBlocks(Y,H,aData,aCountBlocks);
+{$else}
+  RNLPMULLGHASHBlocks(Y,H,aData,aCountBlocks);
+{$ifend}
+  fY1:=TRNLMemoryAccess.LoadBigEndianUInt64(Y[0]);
+  fY0:=TRNLMemoryAccess.LoadBigEndianUInt64(Y[8]);
+  FillChar(Y,SizeOf(Y),#0);
+  FillChar(H,SizeOf(H),#0);
+  exit;
+ end;
+{$ifend}
+ for Index:=0 to aCountBlocks-1 do begin
+  fY1:=fY1 xor TRNLMemoryAccess.LoadBigEndianUInt64(PRNLUInt8Array(@aData)^[Index shl 4]);
+  fY0:=fY0 xor TRNLMemoryAccess.LoadBigEndianUInt64(PRNLUInt8Array(@aData)^[(Index shl 4)+8]);
+  MultiplyByH;
+ end;
+end;
+
+procedure TRNLGHASH.UpdatePadded(const aData;const aSize:TRNLSizeUInt);
+var Last:array[0..15] of TRNLUInt8;
+begin
+ if aSize>=16 then begin
+  UpdateBlocks(aData,aSize shr 4);
+ end;
+ if (aSize and 15)<>0 then begin
+  FillChar(Last,SizeOf(Last),#0);
+  Move(PRNLUInt8Array(@aData)^[aSize and not TRNLSizeUInt(15)],Last[0],aSize and 15);
+  UpdateBlocks(Last,1);
+  FillChar(Last,SizeOf(Last),#0);
+ end;
+end;
+
+procedure TRNLGHASH.Finalize(out aValue);
+begin
+ TRNLMemoryAccess.StoreBigEndianUInt64(PRNLUInt8Array(@aValue)^[0],fY1);
+ TRNLMemoryAccess.StoreBigEndianUInt64(PRNLUInt8Array(@aValue)^[8],fY0);
+end;
+
+procedure TRNLGHASH.Clear;
+begin
+ FillChar(self,SizeOf(TRNLGHASH),#0);
+end;
+
+function TRNLAESGCM.Initialize(const aKey;const aKeySize:TRNLSizeInt):boolean;
+var Zero:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+begin
+ FillChar(fH,SizeOf(fH),#0);
+ result:=fAES.Initialize(aKey,aKeySize);
+ if result then begin
+  // H = E(K, 0^128), SP 800-38D section 7.1 step 1
+  FillChar(Zero,SizeOf(Zero),#0);
+  fAES.EncryptBlock(fH,Zero);
+ end;
+end;
+
+procedure TRNLAESGCM.Clear;
+begin
+ fAES.Clear;
+ FillChar(fH,SizeOf(fH),#0);
+end;
+
+procedure TRNLAESGCM.ComputeTag(out aTag;
+                                const aNonce;
+                                const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                                const aCipherText;const aCipherTextSize:TRNLSizeUInt);
+var Hash:TRNLGHASH;
+    Lengths,CounterBlock,Mask:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+    Index:TRNLSizeInt;
+begin
+ // S = GHASH(A | pad | C | pad | [len(A)]64 | [len(C)]64), lengths in bits and big endian
+ Hash.Initialize(fH);
+ Hash.UpdatePadded(aAssociatedData,aAssociatedDataSize);
+ Hash.UpdatePadded(aCipherText,aCipherTextSize);
+ TRNLMemoryAccess.StoreBigEndianUInt64(Lengths[0],TRNLUInt64(aAssociatedDataSize) shl 3);
+ TRNLMemoryAccess.StoreBigEndianUInt64(Lengths[8],TRNLUInt64(aCipherTextSize) shl 3);
+ Hash.UpdatePadded(Lengths,SizeOf(Lengths));
+ Hash.Finalize(aTag);
+ // T = E(K, J0) xor S, with J0 = nonce | 00000001 for a nonce of twelve bytes
+ Move(aNonce,CounterBlock[0],NonceSize);
+ TRNLMemoryAccess.StoreBigEndianUInt32(CounterBlock[NonceSize],1);
+ fAES.EncryptBlock(Mask,CounterBlock);
+ for Index:=0 to TagSize-1 do begin
+  PRNLUInt8Array(@aTag)^[Index]:=PRNLUInt8Array(@aTag)^[Index] xor Mask[Index];
+ end;
+ Hash.Clear;
+ FillChar(Mask,SizeOf(Mask),#0);
+end;
+
+function TRNLAESGCM.Encrypt(out aCipherText;out aTag;
+                            const aNonce;
+                            const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                            const aPlainText;const aPlainTextSize:TRNLSizeUInt):boolean;
+var CounterBlock:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+begin
+ result:=TRNLUInt64(aPlainTextSize)<=MaximumPlainTextSize;
+ if result then begin
+  // The payload starts at inc32(J0), one block after the one that masks the tag
+  Move(aNonce,CounterBlock[0],NonceSize);
+  TRNLMemoryAccess.StoreBigEndianUInt32(CounterBlock[NonceSize],2);
+  if aPlainTextSize>0 then begin
+   fAES.CounterMode(aCipherText,aPlainText,aPlainTextSize,CounterBlock);
+  end;
+  ComputeTag(aTag,aNonce,aAssociatedData,aAssociatedDataSize,aCipherText,aPlainTextSize);
+ end;
+end;
+
+function TRNLAESGCM.Decrypt(out aPlainText;
+                            const aNonce;const aTag;
+                            const aAssociatedData;const aAssociatedDataSize:TRNLSizeUInt;
+                            const aCipherText;const aCipherTextSize:TRNLSizeUInt):boolean;
+var CounterBlock:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+    ComputedTag:array[0..TagSize-1] of TRNLUInt8;
+begin
+ result:=false;
+ if TRNLUInt64(aCipherTextSize)>MaximumPlainTextSize then begin
+  exit;
+ end;
+ ComputeTag(ComputedTag,aNonce,aAssociatedData,aAssociatedDataSize,aCipherText,aCipherTextSize);
+ // As in TRNLChaCha20Poly1305: checked before a single byte is decrypted, and in constant time
+ if TRNLMemory.SecureIsEqual(aTag,ComputedTag,TagSize) then begin
+  Move(aNonce,CounterBlock[0],NonceSize);
+  TRNLMemoryAccess.StoreBigEndianUInt32(CounterBlock[NonceSize],2);
+  if aCipherTextSize>0 then begin
+   fAES.CounterMode(aPlainText,aCipherText,aCipherTextSize,CounterBlock);
+  end;
+  result:=true;
+ end;
+ FillChar(ComputedTag,SizeOf(ComputedTag),#0);
 end;
 
 constructor TRNLSpinLock.Create;
@@ -31479,15 +37359,21 @@ begin
     TRNLP256.SelfTest;
     TRNLP384.SelfTest;
    end;
+   RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_RSA:begin
+    TRNLRSA.SelfTest;
+   end;
    RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CERTIFICATES:begin
     TRNLASN1Reader.SelfTest;
     TRNLX509Certificate.SelfTest;
     TRNLX509.SelfTest;
+    TRNLX509TrustStore.SelfTest;
    end;
    RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_CIPHERS:begin
     TRNLChaCha20.SelfTest;
     TRNLPoly1305.SelfTest;
     TRNLChaCha20Poly1305.SelfTest;
+    TRNLAES.SelfTest;
+    TRNLAESGCM.SelfTest;
    end;
    RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_HASHES:begin
     TRNLSHA512.SelfTest;
@@ -31510,6 +37396,10 @@ begin
     TRNLBase64.SelfTest;
     TRNLTURNCredentials.SelfTest;
    end;
+   RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_HTTP:begin
+    TRNLHTTPURL.SelfTest;
+    TRNLHTTPResponseParser.SelfTest;
+   end;
    else {RNL_CRYPTOGRAPHY_SELF_TEST_GROUP_RECORD_LAYERS:}begin
     TRNLDTLSRecord.SelfTest;
     TRNLDTLS12Record.SelfTest;
@@ -31522,6 +37412,9 @@ begin
     TRNLDTLS13CertificateVerify.SelfTest;
     TRNLDTLS13ACK.SelfTest;
     TRNLDTLSVerification.SelfTest;
+    TRNLTLS13Record.SelfTest;
+    TRNLTLS13Transcript.SelfTest;
+    TRNLTLS13ClientHello.SelfTest;
    end;
   end;
  finally
@@ -49410,9 +55303,1886 @@ begin
  end;
 end;
 
+// Seconds since the Unix epoch in UTC, which is what a certificate's validity is measured in. Not the
+// monotonic clock of TRNLInstance.Time, which has no epoch at all.
+function RNLWallClockUnixSeconds:TRNLInt64;
+{$if defined(Windows)}
+var FileTime:TFileTime;
+begin
+ // Hundreds of nanoseconds since 1601
+ GetSystemTimeAsFileTime(FileTime);
+ result:=(TRNLInt64(FileTime.dwHighDateTime) shl 32) or TRNLInt64(FileTime.dwLowDateTime);
+ result:=(result-TRNLInt64(116444736000000000)) div 10000000;
+end;
+{$elseif defined(fpc)}
+var tv:TTimeVal;
+begin
+ fpgettimeofday(@tv,nil);
+ result:=tv.tv_sec;
+end;
+{$else}
+var tv:TimeVal;
+begin
+ gettimeofday(tv,nil);
+ result:=tv.tv_sec;
+end;
+{$ifend}
+
+function RNLHTTPLowerCase(const aText:TRNLRawByteString):TRNLRawByteString;
+var Index:TRNLSizeInt;
+begin
+ result:=aText;
+ for Index:=1 to length(result) do begin
+  if result[Index] in ['A'..'Z'] then begin
+   result[Index]:=AnsiChar(ord(result[Index])+32);
+  end;
+ end;
+end;
+
+function RNLHTTPTrim(const aText:TRNLRawByteString):TRNLRawByteString;
+var First,Last:TRNLSizeInt;
+begin
+ First:=1;
+ Last:=length(aText);
+ while (First<=Last) and (aText[First] in [' ',#9]) do begin
+  inc(First);
+ end;
+ while (Last>=First) and (aText[Last] in [' ',#9]) do begin
+  dec(Last);
+ end;
+ result:=Copy(aText,First,(Last-First)+1);
+end;
+
+function TRNLHTTPURL.Parse(const aURL:TRNLRawByteString):boolean;
+var SchemeEnd,AuthorityEnd,Index,Colon:TRNLSizeInt;
+    Authority,PortText:TRNLRawByteString;
+    PortValue:TRNLInt64;
+begin
+ result:=false;
+ Scheme:='';
+ Host:='';
+ Port:=0;
+ Path:='';
+ SchemeEnd:=Pos(TRNLRawByteString('://'),aURL);
+ if SchemeEnd<2 then begin
+  exit;
+ end;
+ Scheme:=RNLHTTPLowerCase(Copy(aURL,1,SchemeEnd-1));
+ if Scheme='http' then begin
+  Port:=80;
+ end else if Scheme='https' then begin
+  Port:=443;
+ end else begin
+  exit;
+ end;
+ AuthorityEnd:=SchemeEnd+3;
+ while (AuthorityEnd<=length(aURL)) and not (aURL[AuthorityEnd] in ['/','?','#']) do begin
+  inc(AuthorityEnd);
+ end;
+ Authority:=Copy(aURL,SchemeEnd+3,AuthorityEnd-(SchemeEnd+3));
+ Path:=Copy(aURL,AuthorityEnd,MaxInt);
+ Index:=Pos(TRNLRawByteString('#'),Path);
+ if Index>0 then begin
+  Path:=Copy(Path,1,Index-1);
+ end;
+ if (length(Path)=0) or (Path[1]<>'/') then begin
+  Path:='/'+Path;
+ end;
+ // Credentials in a URL are refused, not used
+ if (length(Authority)=0) or (Pos(TRNLRawByteString('@'),Authority)>0) then begin
+  exit;
+ end;
+ PortText:='';
+ if Authority[1]='[' then begin
+  Index:=Pos(TRNLRawByteString(']'),Authority);
+  if Index<3 then begin
+   exit;
+  end;
+  Host:=Copy(Authority,2,Index-2);
+  if Index<length(Authority) then begin
+   if Authority[Index+1]<>':' then begin
+    exit;
+   end;
+   PortText:=Copy(Authority,Index+2,MaxInt);
+  end;
+ end else begin
+  Colon:=0;
+  for Index:=length(Authority) downto 1 do begin
+   if Authority[Index]=':' then begin
+    Colon:=Index;
+    break;
+   end;
+  end;
+  if Colon>0 then begin
+   Host:=Copy(Authority,1,Colon-1);
+   PortText:=Copy(Authority,Colon+1,MaxInt);
+  end else begin
+   Host:=Authority;
+  end;
+ end;
+ if length(Host)=0 then begin
+  exit;
+ end;
+ for Index:=1 to length(Host) do begin
+  if ord(Host[Index])<33 then begin
+   exit;
+  end;
+ end;
+ Host:=RNLHTTPLowerCase(Host);
+ if length(PortText)>0 then begin
+  if length(PortText)>5 then begin
+   exit;
+  end;
+  PortValue:=0;
+  for Index:=1 to length(PortText) do begin
+   if not (PortText[Index] in ['0'..'9']) then begin
+    exit;
+   end;
+   PortValue:=(PortValue*10)+(ord(PortText[Index])-ord('0'));
+  end;
+  if (PortValue<1) or (PortValue>65535) then begin
+   exit;
+  end;
+  Port:=PortValue;
+ end;
+ result:=true;
+end;
+
+function TRNLHTTPURL.IsSecure:boolean;
+begin
+ result:=Scheme='https';
+end;
+
+function TRNLHTTPURL.Authority:TRNLRawByteString;
+begin
+ if Pos(TRNLRawByteString(':'),Host)>0 then begin
+  result:='['+Host+']';
+ end else begin
+  result:=Host;
+ end;
+ if not (((Scheme='http') and (Port=80)) or ((Scheme='https') and (Port=443))) then begin
+  result:=result+':'+TRNLRawByteString(IntToStr(Port));
+ end;
+end;
+
+function TRNLHTTPURL.ToString:TRNLRawByteString;
+begin
+ result:=Scheme+'://'+Authority+Path;
+end;
+
+class function TRNLHTTPURL.Resolve(const aBase,aReference:TRNLRawByteString):TRNLRawByteString;
+type TComponents=record
+      Scheme,Authority,Path,Query,Fragment:TRNLRawByteString;
+      HasScheme,HasAuthority,HasQuery,HasFragment:boolean;
+     end;
+ // RFC 3986 appendix B, without the regular expression
+ procedure Split(const aURI:TRNLRawByteString;out aComponents:TComponents);
+ var Index,Start:TRNLSizeInt;
+     Valid:boolean;
+ begin
+  aComponents.Scheme:='';
+  aComponents.Authority:='';
+  aComponents.Path:='';
+  aComponents.Query:='';
+  aComponents.Fragment:='';
+  aComponents.HasScheme:=false;
+  aComponents.HasAuthority:=false;
+  aComponents.HasQuery:=false;
+  aComponents.HasFragment:=false;
+  Start:=1;
+  // A scheme is letters, digits, plus, minus and dots before the first colon, starting with a letter,
+  // and with no slash, question mark or hash in front of the colon
+  Index:=1;
+  Valid:=(length(aURI)>0) and (aURI[1] in ['A'..'Z','a'..'z']);
+  while Valid and (Index<=length(aURI)) and (aURI[Index]<>':') do begin
+   if not (aURI[Index] in ['A'..'Z','a'..'z','0'..'9','+','-','.']) then begin
+    Valid:=false;
+   end;
+   inc(Index);
+  end;
+  if Valid and (Index<=length(aURI)) and (aURI[Index]=':') then begin
+   aComponents.Scheme:=Copy(aURI,1,Index-1);
+   aComponents.HasScheme:=true;
+   Start:=Index+1;
+  end;
+  if Copy(aURI,Start,2)='//' then begin
+   Index:=Start+2;
+   while (Index<=length(aURI)) and not (aURI[Index] in ['/','?','#']) do begin
+    inc(Index);
+   end;
+   aComponents.Authority:=Copy(aURI,Start+2,Index-(Start+2));
+   aComponents.HasAuthority:=true;
+   Start:=Index;
+  end;
+  Index:=Start;
+  while (Index<=length(aURI)) and not (aURI[Index] in ['?','#']) do begin
+   inc(Index);
+  end;
+  aComponents.Path:=Copy(aURI,Start,Index-Start);
+  Start:=Index;
+  if (Start<=length(aURI)) and (aURI[Start]='?') then begin
+   Index:=Start+1;
+   while (Index<=length(aURI)) and (aURI[Index]<>'#') do begin
+    inc(Index);
+   end;
+   aComponents.Query:=Copy(aURI,Start+1,Index-(Start+1));
+   aComponents.HasQuery:=true;
+   Start:=Index;
+  end;
+  if (Start<=length(aURI)) and (aURI[Start]='#') then begin
+   aComponents.Fragment:=Copy(aURI,Start+1,MaxInt);
+   aComponents.HasFragment:=true;
+  end;
+ end;
+ // Section 5.2.4, the loop exactly as the RFC writes it
+ function RemoveDotSegments(const aPath:TRNLRawByteString):TRNLRawByteString;
+ var Input:TRNLRawByteString;
+     Index,Slash:TRNLSizeInt;
+ begin
+  Input:=aPath;
+  result:='';
+  while length(Input)>0 do begin
+   if Copy(Input,1,3)='../' then begin
+    Delete(Input,1,3);
+   end else if Copy(Input,1,2)='./' then begin
+    Delete(Input,1,2);
+   end else if Copy(Input,1,3)='/./' then begin
+    Delete(Input,1,2);
+   end else if Input='/.' then begin
+    Input:='/';
+   end else if (Copy(Input,1,4)='/../') or (Input='/..') then begin
+    if Input='/..' then begin
+     Input:='/';
+    end else begin
+     Delete(Input,1,3);
+    end;
+    // Remove the last segment of the output, with the slash in front of it
+    Slash:=0;
+    for Index:=length(result) downto 1 do begin
+     if result[Index]='/' then begin
+      Slash:=Index;
+      break;
+     end;
+    end;
+    if Slash>0 then begin
+     result:=Copy(result,1,Slash-1);
+    end else begin
+     result:='';
+    end;
+   end else if (Input='.') or (Input='..') then begin
+    Input:='';
+   end else begin
+    // The first segment, with its leading slash if it has one, moves to the output
+    Index:=1;
+    if Input[1]='/' then begin
+     Index:=2;
+    end;
+    while (Index<=length(Input)) and (Input[Index]<>'/') do begin
+     inc(Index);
+    end;
+    result:=result+Copy(Input,1,Index-1);
+    Delete(Input,1,Index-1);
+   end;
+  end;
+ end;
+ function Merge(const aBase:TComponents;const aPath:TRNLRawByteString):TRNLRawByteString;
+ var Index:TRNLSizeInt;
+ begin
+  if aBase.HasAuthority and (length(aBase.Path)=0) then begin
+   result:='/'+aPath;
+  end else begin
+   result:=aPath;
+   for Index:=length(aBase.Path) downto 1 do begin
+    if aBase.Path[Index]='/' then begin
+     result:=Copy(aBase.Path,1,Index)+aPath;
+     break;
+    end;
+   end;
+  end;
+ end;
+var Base,Reference,Target:TComponents;
+begin
+ Split(aBase,Base);
+ Split(aReference,Reference);
+ // Section 5.2.2
+ Target.HasFragment:=Reference.HasFragment;
+ Target.Fragment:=Reference.Fragment;
+ if Reference.HasScheme then begin
+  Target.Scheme:=Reference.Scheme;
+  Target.HasScheme:=true;
+  Target.Authority:=Reference.Authority;
+  Target.HasAuthority:=Reference.HasAuthority;
+  Target.Path:=RemoveDotSegments(Reference.Path);
+  Target.Query:=Reference.Query;
+  Target.HasQuery:=Reference.HasQuery;
+ end else begin
+  if Reference.HasAuthority then begin
+   Target.Authority:=Reference.Authority;
+   Target.HasAuthority:=true;
+   Target.Path:=RemoveDotSegments(Reference.Path);
+   Target.Query:=Reference.Query;
+   Target.HasQuery:=Reference.HasQuery;
+  end else begin
+   if length(Reference.Path)=0 then begin
+    Target.Path:=Base.Path;
+    if Reference.HasQuery then begin
+     Target.Query:=Reference.Query;
+     Target.HasQuery:=true;
+    end else begin
+     Target.Query:=Base.Query;
+     Target.HasQuery:=Base.HasQuery;
+    end;
+   end else begin
+    if Reference.Path[1]='/' then begin
+     Target.Path:=RemoveDotSegments(Reference.Path);
+    end else begin
+     Target.Path:=RemoveDotSegments(Merge(Base,Reference.Path));
+    end;
+    Target.Query:=Reference.Query;
+    Target.HasQuery:=Reference.HasQuery;
+   end;
+   Target.Authority:=Base.Authority;
+   Target.HasAuthority:=Base.HasAuthority;
+  end;
+  Target.Scheme:=Base.Scheme;
+  Target.HasScheme:=Base.HasScheme;
+ end;
+ // Section 5.3
+ result:='';
+ if Target.HasScheme then begin
+  result:=result+Target.Scheme+':';
+ end;
+ if Target.HasAuthority then begin
+  result:=result+'//'+Target.Authority;
+ end;
+ result:=result+Target.Path;
+ if Target.HasQuery then begin
+  result:=result+'?'+Target.Query;
+ end;
+ if Target.HasFragment then begin
+  result:=result+'#'+Target.Fragment;
+ end;
+end;
+
+constructor TRNLHTTPResponseParser.Create;
+begin
+ inherited Create;
+ Initialize(false);
+end;
+
+procedure TRNLHTTPResponseParser.Initialize(const aHeadRequest:boolean);
+begin
+ fState:=RNL_HTTP_RESPONSE_PARSER_STATE_STATUS_LINE;
+ fHeadRequest:=aHeadRequest;
+ fLine:='';
+ fHeaderBytes:=0;
+ fRemaining:=0;
+ fFailure:='';
+ fStatusCode:=0;
+ fReason:='';
+ fMinorVersion:=0;
+ fHeaderNames:=nil;
+ fHeaderValues:=nil;
+ fCountHeaders:=0;
+ fContentLength:=-1;
+ fChunked:=false;
+ fReusable:=false;
+ fBodyReceived:=0;
+end;
+
+procedure TRNLHTTPResponseParser.Fail(const aReason:TRNLRawByteString);
+begin
+ if fState<>RNL_HTTP_RESPONSE_PARSER_STATE_FAILED then begin
+  fFailure:=aReason;
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_FAILED;
+  fReusable:=false;
+ end;
+end;
+
+function TRNLHTTPResponseParser.TakeLine(const aData:PRNLUInt8Array;const aDataSize:TRNLSizeInt;
+                                         var aOffset:TRNLSizeInt;out aLine:TRNLRawByteString):boolean;
+var Start:TRNLSizeInt;
+    Piece:TRNLRawByteString;
+begin
+ result:=false;
+ aLine:='';
+ Start:=aOffset;
+ while (aOffset<aDataSize) and (aData^[aOffset]<>10) do begin
+  inc(aOffset);
+ end;
+ if aOffset>Start then begin
+  SetLength(Piece,aOffset-Start);
+  Move(aData^[Start],Piece[1],aOffset-Start);
+  fLine:=fLine+Piece;
+ end;
+ if length(fLine)>MaximumLineSize then begin
+  Fail('a line longer than '+TRNLRawByteString(IntToStr(MaximumLineSize))+' bytes');
+  exit;
+ end;
+ if aOffset<aDataSize then begin
+  // The LF itself, and a CR before it if there was one: RFC 9112 section 2.2 lets a recipient take a
+  // bare LF as the end of a line
+  inc(aOffset);
+  aLine:=fLine;
+  fLine:='';
+  if (length(aLine)>0) and (aLine[length(aLine)]=#13) then begin
+   SetLength(aLine,length(aLine)-1);
+  end;
+  result:=true;
+ end;
+end;
+
+procedure TRNLHTTPResponseParser.HandleStatusLine(const aLine:TRNLRawByteString);
+var Code:TRNLSizeInt;
+begin
+ // Empty lines before the status line are read past, as a stray CRLF behind the last body is
+ // something servers send
+ if length(aLine)=0 then begin
+  exit;
+ end;
+ if (length(aLine)<12) or (Copy(aLine,1,7)<>'HTTP/1.') or not (aLine[8] in ['0'..'9']) or
+    (aLine[9]<>' ') or not ((aLine[10] in ['1'..'5']) and (aLine[11] in ['0'..'9']) and (aLine[12] in ['0'..'9'])) or
+    ((length(aLine)>12) and (aLine[13]<>' ')) then begin
+  Fail('not an HTTP/1.x status line');
+  exit;
+ end;
+ fMinorVersion:=ord(aLine[8])-ord('0');
+ Code:=((ord(aLine[10])-ord('0'))*100)+((ord(aLine[11])-ord('0'))*10)+(ord(aLine[12])-ord('0'));
+ fStatusCode:=Code;
+ fReason:=Copy(aLine,14,MaxInt);
+ fState:=RNL_HTTP_RESPONSE_PARSER_STATE_HEADERS;
+end;
+
+procedure TRNLHTTPResponseParser.HandleHeaderLine(const aLine:TRNLRawByteString);
+var Colon,Index:TRNLSizeInt;
+    Name_:TRNLRawByteString;
+begin
+ inc(fHeaderBytes,length(aLine)+2);
+ if fHeaderBytes>MaximumHeaderBytes then begin
+  Fail('more header than '+TRNLRawByteString(IntToStr(MaximumHeaderBytes))+' bytes');
+  exit;
+ end;
+ if aLine[1] in [' ',#9] then begin
+  // obs-fold. RFC 9112 section 5.2: a user agent replaces it with a space and goes on.
+  if fCountHeaders=0 then begin
+   Fail('a continuation line with nothing to continue');
+   exit;
+  end;
+  fHeaderValues[fCountHeaders-1]:=RNLHTTPTrim(fHeaderValues[fCountHeaders-1]+' '+RNLHTTPTrim(aLine));
+  exit;
+ end;
+ Colon:=Pos(TRNLRawByteString(':'),aLine);
+ if Colon<2 then begin
+  Fail('a header line without a name');
+  exit;
+ end;
+ Name_:=Copy(aLine,1,Colon-1);
+ // Section 5.1: no whitespace in a field name, nor between it and the colon - it is what request
+ // smuggling has been made of
+ for Index:=1 to length(Name_) do begin
+  if ord(Name_[Index])<=32 then begin
+   Fail('whitespace in a header name');
+   exit;
+  end;
+ end;
+ if fCountHeaders>=MaximumHeaders then begin
+  Fail('more than '+TRNLRawByteString(IntToStr(MaximumHeaders))+' header lines');
+  exit;
+ end;
+ if fCountHeaders>=length(fHeaderNames) then begin
+  SetLength(fHeaderNames,(fCountHeaders*2)+16);
+  SetLength(fHeaderValues,length(fHeaderNames));
+ end;
+ fHeaderNames[fCountHeaders]:=Name_;
+ fHeaderValues[fCountHeaders]:=RNLHTTPTrim(Copy(aLine,Colon+1,MaxInt));
+ inc(fCountHeaders);
+end;
+
+// The next element of a comma separated header list, trimmed; false once the list is used up
+function RNLHTTPNextToken(const aList:TRNLRawByteString;var aPosition:TRNLSizeInt;out aToken:TRNLRawByteString):boolean;
+var Start:TRNLSizeInt;
+begin
+ result:=aPosition<=length(aList);
+ aToken:='';
+ if result then begin
+  Start:=aPosition;
+  while (aPosition<=length(aList)) and (aList[aPosition]<>',') do begin
+   inc(aPosition);
+  end;
+  aToken:=RNLHTTPTrim(Copy(aList,Start,aPosition-Start));
+  inc(aPosition);
+ end;
+end;
+
+// Digits only, no sign, and refused rather than wrapped beyond what an Int64 holds
+function RNLHTTPParseDecimal(const aText:TRNLRawByteString;out aValue:TRNLInt64):boolean;
+var Index:TRNLSizeInt;
+begin
+ aValue:=0;
+ result:=(length(aText)>=1) and (length(aText)<=18);
+ if result then begin
+  for Index:=1 to length(aText) do begin
+   if not (aText[Index] in ['0'..'9']) then begin
+    result:=false;
+    exit;
+   end;
+   aValue:=(aValue*10)+(ord(aText[Index])-ord('0'));
+  end;
+ end;
+end;
+
+procedure TRNLHTTPResponseParser.HeadersComplete;
+var Index,Position:TRNLSizeInt;
+    Name_,Token,LastCoding:TRNLRawByteString;
+    Close_,KeepAlive,HasLength,HasTransferEncoding:boolean;
+    Value:TRNLInt64;
+begin
+
+ // An interim response, 100 Continue or 103 Early Hints: read past to the real one. 101 would switch
+ // protocols, which nothing here asks for.
+ if (fStatusCode>=100) and (fStatusCode<200) then begin
+  if fStatusCode=101 then begin
+   Fail('101 Switching Protocols, which was never asked for');
+   exit;
+  end;
+  fCountHeaders:=0;
+  fHeaderBytes:=0;
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_STATUS_LINE;
+  exit;
+ end;
+
+ Close_:=false;
+ KeepAlive:=false;
+ HasLength:=false;
+ HasTransferEncoding:=false;
+ LastCoding:='';
+ fContentLength:=-1;
+ for Index:=0 to fCountHeaders-1 do begin
+  Name_:=RNLHTTPLowerCase(fHeaderNames[Index]);
+  if Name_='connection' then begin
+   Position:=1;
+   while RNLHTTPNextToken(RNLHTTPLowerCase(fHeaderValues[Index]),Position,Token) do begin
+    if Token='close' then begin
+     Close_:=true;
+    end else if Token='keep-alive' then begin
+     KeepAlive:=true;
+    end;
+   end;
+  end else if Name_='content-length' then begin
+   // Every one of them, and every element of a list in one, has to say the same number
+   Position:=1;
+   while RNLHTTPNextToken(fHeaderValues[Index],Position,Token) do begin
+    if not RNLHTTPParseDecimal(Token,Value) then begin
+     Fail('a Content-Length which is not a number');
+     exit;
+    end;
+    if HasLength and (Value<>fContentLength) then begin
+     Fail('two Content-Lengths which disagree');
+     exit;
+    end;
+    HasLength:=true;
+    fContentLength:=Value;
+   end;
+  end else if Name_='transfer-encoding' then begin
+   HasTransferEncoding:=true;
+   Position:=1;
+   while RNLHTTPNextToken(RNLHTTPLowerCase(fHeaderValues[Index]),Position,Token) do begin
+    if length(Token)>0 then begin
+     LastCoding:=Token;
+    end;
+   end;
+  end;
+ end;
+ fReusable:=((fMinorVersion>=1) and not Close_) or ((fMinorVersion=0) and KeepAlive and not Close_);
+
+ // RFC 9112 section 6.3, in its order
+ if fHeadRequest or (fStatusCode=204) or (fStatusCode=304) then begin
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+ end else if HasTransferEncoding then begin
+  // Transfer-Encoding wins over Content-Length, and a connection which carried both is not used
+  // again: whoever sent both may have meant for someone in between to read the other one
+  if HasLength then begin
+   fReusable:=false;
+  end;
+  fContentLength:=-1;
+  if LastCoding='chunked' then begin
+   fChunked:=true;
+   fState:=RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_SIZE;
+  end else begin
+   fReusable:=false;
+   fState:=RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE;
+  end;
+ end else if HasLength then begin
+  fRemaining:=fContentLength;
+  if fRemaining=0 then begin
+   fState:=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+  end else begin
+   fState:=RNL_HTTP_RESPONSE_PARSER_STATE_BODY_BY_LENGTH;
+  end;
+ end else begin
+  fReusable:=false;
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE;
+ end;
+
+end;
+
+procedure TRNLHTTPResponseParser.HandleChunkSize(const aLine:TRNLRawByteString);
+var Index,Digits:TRNLSizeInt;
+    Value:TRNLInt64;
+begin
+ // chunk-size in hex, then any chunk extensions, which are read past
+ Value:=0;
+ Digits:=0;
+ Index:=1;
+ while (Index<=length(aLine)) and (aLine[Index] in ['0'..'9','a'..'f','A'..'F']) do begin
+  if Digits>=15 then begin
+   Fail('a chunk size too large to be one');
+   exit;
+  end;
+  case aLine[Index] of
+   '0'..'9':begin
+    Value:=(Value shl 4) or (ord(aLine[Index])-ord('0'));
+   end;
+   'a'..'f':begin
+    Value:=(Value shl 4) or (ord(aLine[Index])-ord('a')+10);
+   end;
+   else begin
+    Value:=(Value shl 4) or (ord(aLine[Index])-ord('A')+10);
+   end;
+  end;
+  inc(Digits);
+  inc(Index);
+ end;
+ while (Index<=length(aLine)) and (aLine[Index] in [' ',#9]) do begin
+  inc(Index);
+ end;
+ if (Digits=0) or ((Index<=length(aLine)) and (aLine[Index]<>';')) then begin
+  Fail('a chunk size which is not one');
+  exit;
+ end;
+ if Value=0 then begin
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_TRAILERS;
+ end else begin
+  fRemaining:=Value;
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA;
+ end;
+end;
+
+function TRNLHTTPResponseParser.Feed(const aData;const aDataSize:TRNLSizeInt;const aOnBody:TRNLHTTPBodyProcedure):TRNLSizeInt;
+var Data:PRNLUInt8Array;
+    Offset,Size:TRNLSizeInt;
+    Line:TRNLRawByteString;
+begin
+ Data:=@aData;
+ Offset:=0;
+ while (Offset<aDataSize) and
+       (fState<>RNL_HTTP_RESPONSE_PARSER_STATE_DONE) and
+       (fState<>RNL_HTTP_RESPONSE_PARSER_STATE_FAILED) do begin
+  case fState of
+   RNL_HTTP_RESPONSE_PARSER_STATE_STATUS_LINE:begin
+    if not TakeLine(Data,aDataSize,Offset,Line) then begin
+     break;
+    end;
+    HandleStatusLine(Line);
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_HEADERS:begin
+    if not TakeLine(Data,aDataSize,Offset,Line) then begin
+     break;
+    end;
+    if length(Line)=0 then begin
+     HeadersComplete;
+    end else begin
+     HandleHeaderLine(Line);
+    end;
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_BODY_BY_LENGTH,
+   RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA:begin
+    Size:=aDataSize-Offset;
+    if Size>fRemaining then begin
+     Size:=fRemaining;
+    end;
+    if assigned(aOnBody) then begin
+     aOnBody(Data^[Offset],Size);
+    end;
+    inc(Offset,Size);
+    dec(fRemaining,Size);
+    inc(fBodyReceived,Size);
+    if fRemaining=0 then begin
+     if fState=RNL_HTTP_RESPONSE_PARSER_STATE_BODY_BY_LENGTH then begin
+      fState:=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+     end else begin
+      fState:=RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA_END;
+     end;
+    end;
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_SIZE:begin
+    if not TakeLine(Data,aDataSize,Offset,Line) then begin
+     break;
+    end;
+    HandleChunkSize(Line);
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_DATA_END:begin
+    if not TakeLine(Data,aDataSize,Offset,Line) then begin
+     break;
+    end;
+    if length(Line)<>0 then begin
+     Fail('a chunk longer than its size');
+    end else begin
+     fState:=RNL_HTTP_RESPONSE_PARSER_STATE_CHUNK_SIZE;
+    end;
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_TRAILERS:begin
+    // Trailer fields are read past: nothing here is allowed to depend on them
+    if not TakeLine(Data,aDataSize,Offset,Line) then begin
+     break;
+    end;
+    if length(Line)=0 then begin
+     fState:=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+    end else begin
+     inc(fHeaderBytes,length(Line)+2);
+     if fHeaderBytes>MaximumHeaderBytes then begin
+      Fail('more trailer than '+TRNLRawByteString(IntToStr(MaximumHeaderBytes))+' bytes');
+     end;
+    end;
+   end;
+   RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE:begin
+    Size:=aDataSize-Offset;
+    if assigned(aOnBody) then begin
+     aOnBody(Data^[Offset],Size);
+    end;
+    inc(Offset,Size);
+    inc(fBodyReceived,Size);
+   end;
+   else begin
+    break;
+   end;
+  end;
+ end;
+ result:=Offset;
+end;
+
+procedure TRNLHTTPResponseParser.ConnectionClosed;
+begin
+ if fState=RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE then begin
+  fState:=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+  fReusable:=false;
+ end else if fState<>RNL_HTTP_RESPONSE_PARSER_STATE_DONE then begin
+  Fail('the connection ended in the middle of the response');
+ end;
+end;
+
+function TRNLHTTPResponseParser.Header(const aName:TRNLRawByteString):TRNLRawByteString;
+var Index:TRNLSizeInt;
+    Name_:TRNLRawByteString;
+begin
+ result:='';
+ Name_:=RNLHTTPLowerCase(aName);
+ for Index:=0 to fCountHeaders-1 do begin
+  if RNLHTTPLowerCase(fHeaderNames[Index])=Name_ then begin
+   result:=fHeaderValues[Index];
+   exit;
+  end;
+ end;
+end;
+
+function TRNLHTTPResponseParser.HeaderCount:TRNLSizeInt;
+begin
+ result:=fCountHeaders;
+end;
+
+function TRNLHTTPResponseParser.HeaderName(const aIndex:TRNLSizeInt):TRNLRawByteString;
+begin
+ result:=fHeaderNames[aIndex];
+end;
+
+function TRNLHTTPResponseParser.HeaderValue(const aIndex:TRNLSizeInt):TRNLRawByteString;
+begin
+ result:=fHeaderValues[aIndex];
+end;
+
+function TRNLHTTPResponse.Header(const aName:TRNLRawByteString):TRNLRawByteString;
+var Lines,Name_,Line:TRNLRawByteString;
+    Position,Colon:TRNLSizeInt;
+begin
+ result:='';
+ Name_:=RNLHTTPLowerCase(aName);
+ Lines:=Headers;
+ while length(Lines)>0 do begin
+  Position:=Pos(TRNLRawByteString(#13#10),Lines);
+  if Position=0 then begin
+   Line:=Lines;
+   Lines:='';
+  end else begin
+   Line:=Copy(Lines,1,Position-1);
+   Delete(Lines,1,Position+1);
+  end;
+  Colon:=Pos(TRNLRawByteString(':'),Line);
+  if (Colon>1) and (RNLHTTPLowerCase(Copy(Line,1,Colon-1))=Name_) then begin
+   result:=RNLHTTPTrim(Copy(Line,Colon+1,MaxInt));
+   exit;
+  end;
+ end;
+end;
+
+constructor TRNLHTTPConnection.Create(const aNetwork:TRNLNetwork;const aInstance:TRNLInstance);
+begin
+ inherited Create;
+ fNetwork:=aNetwork;
+ fInstance:=aInstance;
+ fSocket:=RNL_SOCKET_NULL;
+ fTLS:=nil;
+end;
+
+destructor TRNLHTTPConnection.Destroy;
+begin
+ Close;
+ inherited Destroy;
+end;
+
+procedure TRNLHTTPConnection.Close;
+begin
+ FreeAndNil(fTLS);
+ if fSocket<>RNL_SOCKET_NULL then begin
+  fNetwork.SocketDestroy(fSocket);
+  fSocket:=RNL_SOCKET_NULL;
+ end;
+end;
+
+function TRNLHTTPConnection.Open(const aAddress:TRNLAddress;const aTimeout:TRNLInt64):boolean;
+var Conditions:TRNLSocketWaitConditions;
+    Error:TRNLInt32;
+begin
+ result:=false;
+ fFamily:=aAddress.GetAddressFamily;
+ fSocket:=fNetwork.SocketCreate(RNL_SOCKET_TYPE_STREAM,fFamily);
+ if fSocket=RNL_SOCKET_NULL then begin
+  exit;
+ end;
+ fNetwork.SocketSetOption(fSocket,RNL_SOCKET_OPTION_NONBLOCK,1);
+ fNetwork.SocketSetOption(fSocket,RNL_SOCKET_OPTION_NODELAY,1);
+ if not fNetwork.SocketConnect(fSocket,aAddress,fFamily) then begin
+  Close;
+  exit;
+ end;
+ // A non blocking connect is finished when the socket can be written to, and how it finished the
+ // pending error says
+ Conditions:=[RNL_SOCKET_WAIT_CONDITION_IO_SEND];
+ if not (fNetwork.SocketWait([fSocket],Conditions,aTimeout) and
+         (RNL_SOCKET_WAIT_CONDITION_IO_SEND in Conditions)) then begin
+  Close;
+  exit;
+ end;
+ if fNetwork.SocketGetOption(fSocket,RNL_SOCKET_OPTION_ERROR,Error) and (Error<>0) then begin
+  Close;
+  exit;
+ end;
+ result:=true;
+end;
+
+function TRNLHTTPConnection.Flush(const aDeadline:TRNLUInt64):boolean;
+var Size,Offset,Sent:TRNLSizeInt;
+    Conditions:TRNLSocketWaitConditions;
+    Now_:TRNLUInt64;
+begin
+ result:=true;
+ if not assigned(fTLS) then begin
+  exit;
+ end;
+ while fTLS.OutgoingSize>0 do begin
+  Size:=fTLS.PopOutgoing(fBuffer,SizeOf(fBuffer));
+  Offset:=0;
+  while Offset<Size do begin
+   Sent:=fNetwork.SendStream(fSocket,fBuffer[Offset],Size-Offset);
+   if Sent<0 then begin
+    result:=false;
+    exit;
+   end;
+   if Sent=0 then begin
+    Now_:=TRNLUInt64(fInstance.Time);
+    if Now_>=aDeadline then begin
+     result:=false;
+     exit;
+    end;
+    Conditions:=[RNL_SOCKET_WAIT_CONDITION_IO_SEND];
+    fNetwork.SocketWait([fSocket],Conditions,aDeadline-Now_);
+   end;
+   inc(Offset,Sent);
+  end;
+ end;
+end;
+
+function TRNLHTTPConnection.StartTLS(const aRandomGenerator:TRNLRandomGenerator;const aHost:TRNLRawByteString;
+                                     const aVerification:TRNLDTLSVerification;const aTimeout:TRNLInt64):boolean;
+var Deadline,Now_:TRNLUInt64;
+    Size:TRNLSizeInt;
+    Conditions:TRNLSocketWaitConditions;
+begin
+ result:=false;
+ fSecure:=true;
+ fTLS:=TRNLTLS13Client.Create(aRandomGenerator,aHost,aVerification,'http/1.1');
+ fTLS.Start;
+ Deadline:=TRNLUInt64(fInstance.Time)+TRNLUInt64(aTimeout);
+ repeat
+  if not Flush(Deadline) then begin
+   exit;
+  end;
+  case fTLS.State of
+   RNL_TLS13_CLIENT_STATE_ESTABLISHED:begin
+    result:=true;
+    exit;
+   end;
+   RNL_TLS13_CLIENT_STATE_FAILED,RNL_TLS13_CLIENT_STATE_CLOSED:begin
+    exit;
+   end;
+   else begin
+   end;
+  end;
+  Now_:=TRNLUInt64(fInstance.Time);
+  if Now_>=Deadline then begin
+   exit;
+  end;
+  Conditions:=[RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE];
+  if fNetwork.SocketWait([fSocket],Conditions,Deadline-Now_) and
+     (RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in Conditions) then begin
+   Size:=fNetwork.ReceiveStream(fSocket,fBuffer,SizeOf(fBuffer));
+   if Size<0 then begin
+    exit;
+   end;
+   if Size>0 then begin
+    fTLS.ProcessIncoming(fBuffer,Size);
+   end;
+  end;
+ until false;
+end;
+
+function TRNLHTTPConnection.Write(const aData;const aDataSize:TRNLSizeInt;const aTimeout:TRNLInt64):boolean;
+var Deadline,Now_:TRNLUInt64;
+    Offset,Sent:TRNLSizeInt;
+    Conditions:TRNLSocketWaitConditions;
+begin
+ Deadline:=TRNLUInt64(fInstance.Time)+TRNLUInt64(aTimeout);
+ if assigned(fTLS) then begin
+  result:=fTLS.Send(aData,aDataSize) and Flush(Deadline);
+  exit;
+ end;
+ result:=false;
+ Offset:=0;
+ while Offset<aDataSize do begin
+  Sent:=fNetwork.SendStream(fSocket,PRNLUInt8Array(@aData)^[Offset],aDataSize-Offset);
+  if Sent<0 then begin
+   exit;
+  end;
+  if Sent=0 then begin
+   Now_:=TRNLUInt64(fInstance.Time);
+   if Now_>=Deadline then begin
+    exit;
+   end;
+   Conditions:=[RNL_SOCKET_WAIT_CONDITION_IO_SEND];
+   fNetwork.SocketWait([fSocket],Conditions,Deadline-Now_);
+  end;
+  inc(Offset,Sent);
+ end;
+ result:=true;
+end;
+
+function TRNLHTTPConnection.Read(out aData;const aMaximumDataSize:TRNLSizeInt;const aTimeout:TRNLInt64):TRNLSizeInt;
+var Deadline,Now_:TRNLUInt64;
+    Size:TRNLSizeInt;
+    Conditions:TRNLSocketWaitConditions;
+begin
+ Deadline:=TRNLUInt64(fInstance.Time)+TRNLUInt64(aTimeout);
+ repeat
+  if assigned(fTLS) then begin
+   if fTLS.ApplicationDataSize>0 then begin
+    result:=fTLS.PopApplicationData(aData,aMaximumDataSize);
+    exit;
+   end;
+   // A close_notify or a failure, with nothing left to hand out, is the end of the connection
+   if (fTLS.State=RNL_TLS13_CLIENT_STATE_CLOSED) or (fTLS.State=RNL_TLS13_CLIENT_STATE_FAILED) then begin
+    result:=-1;
+    exit;
+   end;
+  end;
+  Now_:=TRNLUInt64(fInstance.Time);
+  if Now_>=Deadline then begin
+   result:=0;
+   exit;
+  end;
+  Conditions:=[RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE];
+  if fNetwork.SocketWait([fSocket],Conditions,Deadline-Now_) and
+     (RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in Conditions) then begin
+   if assigned(fTLS) then begin
+    Size:=fNetwork.ReceiveStream(fSocket,fBuffer,SizeOf(fBuffer));
+    if Size<0 then begin
+     result:=-1;
+     exit;
+    end;
+    if Size>0 then begin
+     fTLS.ProcessIncoming(fBuffer,Size);
+     // A KeyUpdate wants an answer, and anything the client queued has to go out
+     if not Flush(Deadline) then begin
+      result:=-1;
+      exit;
+     end;
+    end;
+   end else begin
+    result:=fNetwork.ReceiveStream(fSocket,aData,aMaximumDataSize);
+    if result<>0 then begin
+     exit;
+    end;
+   end;
+  end;
+ until false;
+end;
+
+constructor TRNLHTTPClient.Create(const aNetwork:TRNLNetwork=nil);
+begin
+ inherited Create;
+ fInstance:=TRNLInstance.Create;
+ if assigned(aNetwork) then begin
+  fNetwork:=aNetwork;
+  fOwnsNetwork:=false;
+ end else begin
+  fNetwork:=TRNLRealNetwork.Create(fInstance);
+  fOwnsNetwork:=true;
+ end;
+ fRandomGenerator:=TRNLRandomGenerator.Create;
+ fTrustStore:=nil;
+ fOwnsTrustStore:=false;
+ fTimeout:=30000;
+ fMaximumRedirects:=10;
+ fUserAgent:='RNL';
+end;
+
+destructor TRNLHTTPClient.Destroy;
+begin
+ CloseIdleConnection;
+ if fOwnsTrustStore then begin
+  FreeAndNil(fTrustStore);
+ end;
+ FreeAndNil(fRandomGenerator);
+ if fOwnsNetwork then begin
+  FreeAndNil(fNetwork);
+ end;
+ FreeAndNil(fInstance);
+ inherited Destroy;
+end;
+
+procedure TRNLHTTPClient.UseTrustStore(const aTrustStore:TRNLX509TrustStore);
+begin
+ if fOwnsTrustStore then begin
+  FreeAndNil(fTrustStore);
+ end;
+ fTrustStore:=aTrustStore;
+ fOwnsTrustStore:=false;
+end;
+
+procedure TRNLHTTPClient.AddPin(const aFingerprint:TRNLDTLSVerification.TFingerprint);
+begin
+ SetLength(fPins,length(fPins)+1);
+ fPins[length(fPins)-1]:=aFingerprint;
+end;
+
+procedure TRNLHTTPClient.MapHost(const aHost,aAddress:TRNLRawByteString);
+begin
+ SetLength(fHostMap,length(fHostMap)+1);
+ fHostMap[length(fHostMap)-1].Host:=RNLHTTPLowerCase(aHost);
+ fHostMap[length(fHostMap)-1].Address:=aAddress;
+end;
+
+procedure TRNLHTTPClient.CloseIdleConnection;
+begin
+ FreeAndNil(fIdle);
+end;
+
+function TRNLHTTPClient.Verification(const aHost:TRNLRawByteString):TRNLDTLSVerification;
+var Index:TRNLSizeInt;
+begin
+ if length(fPins)>0 then begin
+  result.InitializeFingerprints;
+  for Index:=0 to length(fPins)-1 do begin
+   result.AddFingerprint(fPins[Index]);
+  end;
+ end else begin
+  if not assigned(fTrustStore) then begin
+   fTrustStore:=TRNLX509TrustStore.Create;
+   fOwnsTrustStore:=true;
+   fTrustStore.AddSystemRoots;
+  end;
+  if fClock<>0 then begin
+   result.InitializeChain(aHost,fTrustStore,fClock);
+  end else begin
+   result.InitializeChain(aHost,fTrustStore,RNLWallClockUnixSeconds);
+  end;
+ end;
+end;
+
+function TRNLHTTPClient.ResolveHost(const aHost:TRNLRawByteString;out aAddress:TRNLAddress;const aPort:TRNLUInt16):boolean;
+var Index:TRNLSizeInt;
+    Name_:TRNLRawByteString;
+begin
+ Name_:=aHost;
+ for Index:=0 to length(fHostMap)-1 do begin
+  if fHostMap[Index].Host=RNLHTTPLowerCase(aHost) then begin
+   Name_:=fHostMap[Index].Address;
+   break;
+  end;
+ end;
+ aAddress:=RNL_ADDRESS_NONE;
+ result:=fNetwork.AddressSetHost(aAddress,Name_);
+ aAddress.Port:=aPort;
+end;
+
+procedure TRNLHTTPClient.OnBody(const aData;const aDataSize:TRNLSizeInt);
+var Cancel:boolean;
+begin
+ // Decided here, at the first byte of the body: one Feed reads the headers and the start of the body
+ // in the same breath, so this is the only place which comes after the one and before the other
+ if not fBodyDecided then begin
+  DecideBody;
+ end;
+ if fDiscardBody or (aDataSize<=0) then begin
+  exit;
+ end;
+ fBodyHash.Update(aData,aDataSize);
+ inc(fBodySize,aDataSize);
+ if assigned(fOutput) and not fWriteFailed then begin
+  try
+   fOutput.WriteBuffer(aData,aDataSize);
+  except
+   fWriteFailed:=true;
+  end;
+ end;
+ if assigned(fOnProgress) then begin
+  Cancel:=false;
+  fOnProgress(self,fBodySize,fBodyTotal,Cancel);
+  if Cancel then begin
+   fCancelled:=true;
+  end;
+ end;
+end;
+
+procedure TRNLHTTPClient.DecideBody;
+var Status:TRNLInt32;
+    ContentRange:TRNLRawByteString;
+    Expected:TRNLRawByteString;
+begin
+ fBodyDecided:=true;
+ Status:=fParser.StatusCode;
+ // The body of a redirect which is going to be followed is nobody's business
+ if ((Status=301) or (Status=302) or (Status=303) or (Status=307) or (Status=308)) and
+    (length(fParser.Header('Location'))>0) and (fMaximumRedirects>0) then begin
+  fDiscardBody:=true;
+  exit;
+ end;
+ if fDownloadMode then begin
+  if (Status=206) and (fResumeOffset>0) then begin
+   // Content-Range: bytes first-last/total, and first has to be where the file ends
+   ContentRange:=RNLHTTPLowerCase(fParser.Header('Content-Range'));
+   Expected:='bytes '+TRNLRawByteString(IntToStr(fResumeOffset))+'-';
+   if Copy(ContentRange,1,length(Expected))<>Expected then begin
+    fRangeMismatch:=true;
+    fDiscardBody:=true;
+    exit;
+   end;
+   fBodyHash:=fPrimeHash;
+   fBodySize:=fResumeOffset;
+   if fParser.ContentLength>=0 then begin
+    fBodyTotal:=fResumeOffset+fParser.ContentLength;
+   end;
+  end else if (Status>=200) and (Status<300) and (Status<>206) then begin
+   // A server which ignored the range sends the whole file, which then replaces what was there
+   try
+    fOutput.Size:=0;
+    fOutput.Position:=0;
+   except
+    fWriteFailed:=true;
+   end;
+   fBodyHash.Initialize;
+   fBodySize:=0;
+   fBodyTotal:=fParser.ContentLength;
+  end else begin
+   // An error page is not the file
+   fDiscardBody:=true;
+  end;
+  exit;
+ end;
+ fBodyTotal:=fParser.ContentLength;
+end;
+
+function TRNLHTTPClient.Exchange(const aMethod:TRNLRawByteString;const aURL:TRNLHTTPURL;
+                                 const aHeaders:TRNLRawByteString;const aBody:TStream;
+                                 const aParser:TRNLHTTPResponseParser;var aResponse:TRNLHTTPResponse):boolean;
+var Connection:TRNLHTTPConnection;
+    Address:TRNLAddress;
+    Request_:TRNLRawByteString;
+    Buffer:array[0..65535] of TRNLUInt8;
+    Size,Consumed,Attempt:TRNLSizeInt;
+    Reused,Idempotent,GotBytes,LeftOver,Retry,Written:boolean;
+ procedure Failed(const aResult:TRNLHTTPResult;const aReason:TRNLRawByteString);
+ begin
+  aResponse.Result_:=aResult;
+  aResponse.Failure:=aReason;
+ end;
+ procedure TLSFailed;
+ begin
+  if assigned(Connection) and assigned(Connection.TLS) and
+     (Connection.TLS.State=RNL_TLS13_CLIENT_STATE_FAILED) then begin
+   aResponse.TLSFailure:=Connection.TLS.Failure;
+   aResponse.TLSAlert:=Connection.TLS.AlertDescription;
+   aResponse.CertificateVerdict:=Connection.TLS.CertificateVerdict;
+   Failed(RNL_HTTP_RESULT_TLS_FAILED,'the TLS handshake failed');
+  end else begin
+   Failed(RNL_HTTP_RESULT_TIMEOUT,'the TLS handshake did not finish in time');
+  end;
+ end;
+begin
+ result:=false;
+ Idempotent:=(aMethod='GET') or (aMethod='HEAD');
+ for Attempt:=0 to 1 do begin
+  Connection:=nil;
+  Reused:=false;
+  Retry:=false;
+  try
+   if assigned(fIdle) and (fIdle.Secure=aURL.IsSecure) and (fIdle.Host=aURL.Host) and (fIdle.Port=aURL.Port) then begin
+    Connection:=fIdle;
+    fIdle:=nil;
+    Reused:=true;
+   end else begin
+    CloseIdleConnection;
+    if not ResolveHost(aURL.Host,Address,aURL.Port) then begin
+     Failed(RNL_HTTP_RESULT_RESOLVE_FAILED,aURL.Host+' does not resolve');
+     exit;
+    end;
+    Connection:=TRNLHTTPConnection.Create(fNetwork,fInstance);
+    Connection.fHost:=aURL.Host;
+    Connection.fPort:=aURL.Port;
+    if not Connection.Open(Address,fTimeout) then begin
+     Failed(RNL_HTTP_RESULT_CONNECT_FAILED,'no connection to '+aURL.Authority);
+     exit;
+    end;
+    inc(fCountConnectionsOpened);
+    if aURL.IsSecure then begin
+     if not Connection.StartTLS(fRandomGenerator,aURL.Host,Verification(aURL.Host),fTimeout) then begin
+      TLSFailed;
+      exit;
+     end;
+    end;
+   end;
+
+   // The request: what this client always says, then what the caller adds
+   Request_:=aMethod+' '+aURL.Path+' HTTP/1.1'#13#10+
+             'Host: '+aURL.Authority+#13#10+
+             'User-Agent: '+fUserAgent+#13#10+
+             'Accept-Encoding: identity'#13#10;
+   if assigned(aBody) then begin
+    Request_:=Request_+'Content-Length: '+TRNLRawByteString(IntToStr(aBody.Size-aBody.Position))+#13#10;
+   end;
+   Request_:=Request_+aHeaders+#13#10;
+   Written:=Connection.Write(Request_[1],length(Request_),fTimeout);
+   if Written and assigned(aBody) then begin
+    repeat
+     Size:=aBody.Read(Buffer,SizeOf(Buffer));
+     if Size>0 then begin
+      Written:=Connection.Write(Buffer,Size,fTimeout);
+     end;
+    until (Size<=0) or not Written;
+   end;
+   if not Written then begin
+    // A connection kept for reuse may have been closed by the server in the meantime. Once, and only
+    // for a request which may be repeated, that is a reason to try a fresh one.
+    if Reused and (Attempt=0) and Idempotent then begin
+     continue;
+    end;
+    Failed(RNL_HTTP_RESULT_CONNECTION_CLOSED,'the connection broke while sending');
+    exit;
+   end;
+
+   aParser.Initialize(aMethod='HEAD');
+   fParser:=aParser;
+   fBodyDecided:=false;
+   fDiscardBody:=false;
+   fBodyHash.Initialize;
+   fBodySize:=0;
+   fBodyTotal:=-1;
+   fCancelled:=false;
+   fWriteFailed:=false;
+   fRangeMismatch:=false;
+   GotBytes:=false;
+   LeftOver:=false;
+
+   repeat
+    Size:=Connection.Read(Buffer,SizeOf(Buffer),fTimeout);
+    if Size>0 then begin
+     GotBytes:=true;
+     Consumed:=0;
+     while (Consumed<Size) and (aParser.State<>RNL_HTTP_RESPONSE_PARSER_STATE_DONE) and
+           (aParser.State<>RNL_HTTP_RESPONSE_PARSER_STATE_FAILED) do begin
+      inc(Consumed,aParser.Feed(Buffer[Consumed],Size-Consumed,OnBody));
+      if fCancelled or fWriteFailed or fRangeMismatch then begin
+       break;
+      end;
+     end;
+     if (aParser.State=RNL_HTTP_RESPONSE_PARSER_STATE_DONE) and (Consumed<Size) then begin
+      LeftOver:=true;
+     end;
+    end else if Size=0 then begin
+     Failed(RNL_HTTP_RESULT_TIMEOUT,'nothing arrived within the timeout');
+     exit;
+    end else begin
+     aParser.ConnectionClosed;
+     if (not GotBytes) and Reused and (Attempt=0) and Idempotent then begin
+      Retry:=true;
+      break;
+     end;
+     if aParser.State<>RNL_HTTP_RESPONSE_PARSER_STATE_DONE then begin
+      if Connection.Secure and assigned(Connection.TLS) and
+         (Connection.TLS.State=RNL_TLS13_CLIENT_STATE_FAILED) then begin
+       TLSFailed;
+      end else begin
+       Failed(RNL_HTTP_RESULT_CONNECTION_CLOSED,'the connection ended before the response did');
+      end;
+      exit;
+     end;
+    end;
+    if fCancelled then begin
+     Failed(RNL_HTTP_RESULT_CANCELLED,'cancelled');
+     exit;
+    end;
+    if fWriteFailed then begin
+     Failed(RNL_HTTP_RESULT_WRITE_FAILED,'the output could not be written');
+     exit;
+    end;
+    if fRangeMismatch then begin
+     Failed(RNL_HTTP_RESULT_RANGE_MISMATCH,'the server answered with another range than was asked for');
+     exit;
+    end;
+    if aParser.State=RNL_HTTP_RESPONSE_PARSER_STATE_FAILED then begin
+     Failed(RNL_HTTP_RESULT_MALFORMED_RESPONSE,aParser.Failure);
+     exit;
+    end;
+   until aParser.State=RNL_HTTP_RESPONSE_PARSER_STATE_DONE;
+
+   if Retry then begin
+    continue;
+   end;
+   if not fBodyDecided then begin
+    DecideBody;
+   end;
+
+   // Kept for the next request to the same place, if the response allows it and nothing unexpected
+   // came behind it
+   if aParser.Reusable and not LeftOver then begin
+    fIdle:=Connection;
+    Connection:=nil;
+   end;
+   result:=true;
+   exit;
+
+  finally
+   FreeAndNil(Connection);
+  end;
+ end;
+ Failed(RNL_HTTP_RESULT_CONNECTION_CLOSED,'the connection ended before the response did');
+end;
+
+function RNLHTTPRemoveHeader(const aHeaders,aName:TRNLRawByteString):TRNLRawByteString;
+var Lines,Line,Name_:TRNLRawByteString;
+    Position,Colon:TRNLSizeInt;
+begin
+ result:='';
+ Name_:=RNLHTTPLowerCase(aName);
+ Lines:=aHeaders;
+ while length(Lines)>0 do begin
+  Position:=Pos(TRNLRawByteString(#13#10),Lines);
+  if Position=0 then begin
+   Line:=Lines;
+   Lines:='';
+  end else begin
+   Line:=Copy(Lines,1,Position-1);
+   Delete(Lines,1,Position+1);
+  end;
+  Colon:=Pos(TRNLRawByteString(':'),Line);
+  if not ((Colon>1) and (RNLHTTPLowerCase(RNLHTTPTrim(Copy(Line,1,Colon-1)))=Name_)) then begin
+   if length(Line)>0 then begin
+    result:=result+Line+#13#10;
+   end;
+  end;
+ end;
+end;
+
+function TRNLHTTPClient.Request(const aMethod,aURL:TRNLRawByteString;const aHeaders:TRNLRawByteString;
+                                const aBody,aOutput:TStream;out aResponse:TRNLHTTPResponse):boolean;
+var URL,NextURL:TRNLHTTPURL;
+    Method,Headers,Location:TRNLRawByteString;
+    Body:TStream;
+    Parser:TRNLHTTPResponseParser;
+    Status:TRNLInt32;
+    Index:TRNLSizeInt;
+    Hash:TRNLSHA256Context;
+begin
+ result:=false;
+ aResponse.Result_:=RNL_HTTP_RESULT_OK;
+ aResponse.StatusCode:=0;
+ aResponse.Reason:='';
+ aResponse.Headers:='';
+ aResponse.FinalURL:='';
+ aResponse.CountRedirects:=0;
+ aResponse.ContentLength:=-1;
+ aResponse.BodySize:=0;
+ FillChar(aResponse.BodySHA256,SizeOf(TRNLSHA256Hash),#0);
+ aResponse.Failure:='';
+ aResponse.TLSFailure:=RNL_DTLS12_CLIENT_FAILURE_NONE;
+ aResponse.TLSAlert:=0;
+ aResponse.CertificateVerdict:=RNL_X509_VERDICT_ACCEPTED;
+ if not URL.Parse(aURL) then begin
+  aResponse.Result_:=RNL_HTTP_RESULT_BAD_URL;
+  aResponse.Failure:='not an http or https URL';
+  exit;
+ end;
+ Method:=TRNLRawByteString(UpperCase(String(aMethod)));
+ Headers:=aHeaders;
+ Body:=aBody;
+ fOutput:=aOutput;
+ Parser:=TRNLHTTPResponseParser.Create;
+ try
+  repeat
+   aResponse.FinalURL:=URL.ToString;
+   if not Exchange(Method,URL,Headers,Body,Parser,aResponse) then begin
+    exit;
+   end;
+   Status:=Parser.StatusCode;
+   Location:=Parser.Header('Location');
+   if ((Status=301) or (Status=302) or (Status=303) or (Status=307) or (Status=308)) and
+      (length(Location)>0) and (fMaximumRedirects>0) then begin
+    if aResponse.CountRedirects>=fMaximumRedirects then begin
+     aResponse.Result_:=RNL_HTTP_RESULT_TOO_MANY_REDIRECTS;
+     aResponse.Failure:='more than '+TRNLRawByteString(IntToStr(fMaximumRedirects))+' redirects';
+     exit;
+    end;
+    if not NextURL.Parse(TRNLHTTPURL.Resolve(URL.ToString,Location)) then begin
+     aResponse.Result_:=RNL_HTTP_RESULT_MALFORMED_RESPONSE;
+     aResponse.Failure:='a redirect to something which is not an http or https URL';
+     exit;
+    end;
+    // 303 always becomes a GET, and 301 and 302 do for a POST, which is what every client has done
+    // since before RFC 9110 section 15.4 wrote it down. 307 and 308 keep method and body.
+    if (Status=303) or (((Status=301) or (Status=302)) and (Method='POST')) then begin
+     if Method<>'HEAD' then begin
+      Method:='GET';
+     end;
+     Body:=nil;
+     Headers:=RNLHTTPRemoveHeader(Headers,'content-type');
+    end else if assigned(Body) then begin
+     try
+      Body.Position:=0;
+     except
+      aResponse.Result_:=RNL_HTTP_RESULT_REDIRECT_NOT_FOLLOWED;
+      aResponse.Failure:='a redirect which keeps the body, for a body which cannot be read again';
+      exit;
+     end;
+    end;
+    // Credentials are for the host they were given for
+    if (NextURL.Host<>URL.Host) or (NextURL.Port<>URL.Port) or (NextURL.Scheme<>URL.Scheme) then begin
+     Headers:=RNLHTTPRemoveHeader(RNLHTTPRemoveHeader(Headers,'authorization'),'cookie');
+    end;
+    URL:=NextURL;
+    inc(aResponse.CountRedirects);
+    continue;
+   end;
+   break;
+  until false;
+  aResponse.StatusCode:=Parser.StatusCode;
+  aResponse.Reason:=Parser.Reason;
+  aResponse.Headers:='';
+  for Index:=0 to Parser.HeaderCount-1 do begin
+   aResponse.Headers:=aResponse.Headers+Parser.HeaderName(Index)+': '+Parser.HeaderValue(Index)+#13#10;
+  end;
+  aResponse.ContentLength:=Parser.ContentLength;
+  aResponse.BodySize:=fBodySize;
+  Hash:=fBodyHash;
+  Hash.Finalize(aResponse.BodySHA256);
+  result:=true;
+ finally
+  FreeAndNil(Parser);
+  fParser:=nil;
+  fOutput:=nil;
+ end;
+end;
+
+function TRNLHTTPClient.Get(const aURL:TRNLRawByteString;const aOutput:TStream;out aResponse:TRNLHTTPResponse):boolean;
+begin
+ result:=Request('GET',aURL,'',nil,aOutput,aResponse);
+end;
+
+function TRNLHTTPClient.Download(const aURL:TRNLRawByteString;const aFileName:string;out aResponse:TRNLHTTPResponse;
+                                 const aResume:boolean=true;const aHeaders:TRNLRawByteString=''):boolean;
+var Stream:TFileStream;
+    Existing:TRNLInt64;
+    Buffer:array[0..65535] of TRNLUInt8;
+    Size:TRNLSizeInt;
+    Headers:TRNLRawByteString;
+    Hash:TRNLSHA256Context;
+begin
+ result:=false;
+ Existing:=0;
+ try
+  if aResume and FileExists(aFileName) then begin
+   Stream:=TFileStream.Create(aFileName,fmOpenReadWrite or fmShareDenyWrite);
+   Existing:=Stream.Size;
+  end else begin
+   Stream:=TFileStream.Create(aFileName,fmCreate);
+  end;
+ except
+  aResponse.Result_:=RNL_HTTP_RESULT_WRITE_FAILED;
+  aResponse.Failure:='the file could not be opened';
+  exit;
+ end;
+ try
+  // The hash has to cover the whole file, so what is there already goes through it first
+  fPrimeHash.Initialize;
+  if Existing>0 then begin
+   Stream.Position:=0;
+   repeat
+    Size:=Stream.Read(Buffer,SizeOf(Buffer));
+    if Size>0 then begin
+     fPrimeHash.Update(Buffer,Size);
+    end;
+   until Size<=0;
+   Stream.Position:=Existing;
+  end;
+  Headers:=aHeaders;
+  if Existing>0 then begin
+   Headers:=Headers+'Range: bytes='+TRNLRawByteString(IntToStr(Existing))+'-'#13#10;
+  end;
+  fDownloadMode:=true;
+  fResumeOffset:=Existing;
+  try
+   result:=Request('GET',aURL,Headers,nil,Stream,aResponse);
+  finally
+   fDownloadMode:=false;
+  end;
+  // 416 with the size of what is there says the file was complete already
+  if result and (Existing>0) and (aResponse.StatusCode=416) and
+     (RNLHTTPLowerCase(aResponse.Header('Content-Range'))='bytes */'+TRNLRawByteString(IntToStr(Existing))) then begin
+   Hash:=fPrimeHash;
+   Hash.Finalize(aResponse.BodySHA256);
+   aResponse.BodySize:=Existing;
+  end;
+ finally
+  FreeAndNil(Stream);
+ end;
+end;
+
+// RFC 3986 section 5.4, every example, against the base the RFC gives them for. These are the anchor
+// for redirects: a Location header is a reference, and a client which resolves "../x" one level wrong
+// fetches something else. The abnormal ones are where implementations differ, and RFC 3986 gives the
+// strict answer for the last of them, which is the one taken here. The answers were held against
+// Python's urljoin before they went in; it agrees on all but that last one, where it is the lenient
+// kind the RFC also describes.
+class procedure TRNLHTTPURL.SelfTest;
+const Base=TRNLRawByteString('http://a/b/c/d;p?q');
+      Normal:array[0..22,0..1] of TRNLRawByteString=
+       (
+        ('g:h','g:h'),
+        ('g','http://a/b/c/g'),
+        ('./g','http://a/b/c/g'),
+        ('g/','http://a/b/c/g/'),
+        ('/g','http://a/g'),
+        ('//g','http://g'),
+        ('?y','http://a/b/c/d;p?y'),
+        ('g?y','http://a/b/c/g?y'),
+        ('#s','http://a/b/c/d;p?q#s'),
+        ('g#s','http://a/b/c/g#s'),
+        ('g?y#s','http://a/b/c/g?y#s'),
+        (';x','http://a/b/c/;x'),
+        ('g;x','http://a/b/c/g;x'),
+        ('g;x?y#s','http://a/b/c/g;x?y#s'),
+        ('','http://a/b/c/d;p?q'),
+        ('.','http://a/b/c/'),
+        ('./','http://a/b/c/'),
+        ('..','http://a/b/'),
+        ('../','http://a/b/'),
+        ('../g','http://a/b/g'),
+        ('../..','http://a/'),
+        ('../../','http://a/'),
+        ('../../g','http://a/g')
+       );
+      Abnormal:array[0..18,0..1] of TRNLRawByteString=
+       (
+        ('../../../g','http://a/g'),
+        ('../../../../g','http://a/g'),
+        ('/./g','http://a/g'),
+        ('/../g','http://a/g'),
+        ('g.','http://a/b/c/g.'),
+        ('.g','http://a/b/c/.g'),
+        ('g..','http://a/b/c/g..'),
+        ('..g','http://a/b/c/..g'),
+        ('./../g','http://a/b/g'),
+        ('./g/.','http://a/b/c/g/'),
+        ('g/./h','http://a/b/c/g/h'),
+        ('g/../h','http://a/b/c/h'),
+        ('g;x=1/./y','http://a/b/c/g;x=1/y'),
+        ('g;x=1/../y','http://a/b/c/y'),
+        ('g?y/./x','http://a/b/c/g?y/./x'),
+        ('g?y/../x','http://a/b/c/g?y/../x'),
+        ('g#s/./x','http://a/b/c/g#s/./x'),
+        ('g#s/../x','http://a/b/c/g#s/../x'),
+        ('http:g','http:g')
+       );
+var Index:TRNLSizeInt;
+    AllRight:boolean;
+    URL:TRNLHTTPURL;
+begin
+
+ RNLSelfTestBegin('[HTTP] RFC 3986 section 5.4.1, the normal examples of resolving a reference ... ');
+ AllRight:=true;
+ for Index:=Low(Normal) to High(Normal) do begin
+  if Resolve(Base,Normal[Index,0])<>Normal[Index,1] then begin
+   AllRight:=false;
+  end;
+ end;
+ if AllRight then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[HTTP] RFC 3986 section 5.4.2, the abnormal ones, the strict way ... ');
+ AllRight:=true;
+ for Index:=Low(Abnormal) to High(Abnormal) do begin
+  if Resolve(Base,Abnormal[Index,0])<>Abnormal[Index,1] then begin
+   AllRight:=false;
+  end;
+ end;
+ if AllRight then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[HTTP] a URL comes apart into scheme, host, port and path, the fragment dropped ... ');
+ if URL.Parse('https://huggingface.co/a/b?c=d#frag') and (URL.Scheme='https') and
+    (URL.Host='huggingface.co') and (URL.Port=443) and (URL.Path='/a/b?c=d') and
+    (URL.Authority='huggingface.co') and
+    URL.Parse('HTTP://Example.COM') and (URL.Host='example.com') and (URL.Port=80) and (URL.Path='/') and
+    URL.Parse('http://[::1]:8080?x') and (URL.Host='::1') and (URL.Port=8080) and (URL.Path='/?x') and
+    (URL.Authority='[::1]:8080') and (URL.ToString='http://[::1]:8080/?x') then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+ RNLSelfTestBegin('[HTTP] and other schemes, credentials, ports out of range and empty hosts are refused ... ');
+ if (not URL.Parse('ftp://example.com/')) and (not URL.Parse('http://user:secret@example.com/')) and
+    (not URL.Parse('http://example.com:0/')) and (not URL.Parse('http://example.com:65536/')) and
+    (not URL.Parse('http:///path')) and (not URL.Parse('http://example.com:12a/')) and
+    (not URL.Parse('example.com/path')) then begin
+  RNLSelfTestSucceeded;
+ end else begin
+  RNLSelfTestFailure;
+ end;
+
+end;
+
+// What the body procedure of the parser's self test writes into. A class because the parser hands its
+// body to a method, and nothing more than that.
+type TRNLHTTPSelfTestBody=class
+      public
+       Data:TRNLRawByteString;
+       procedure Append(const aData;const aDataSize:TRNLSizeInt);
+     end;
+
+procedure TRNLHTTPSelfTestBody.Append(const aData;const aDataSize:TRNLSizeInt);
+var Old:TRNLSizeInt;
+begin
+ if aDataSize>0 then begin
+  Old:=length(Data);
+  SetLength(Data,Old+aDataSize);
+  Move(aData,Data[Old+1],aDataSize);
+ end;
+end;
+
+// RFC 9112 on responses built here. No published suite of responses exists to anchor this, so each rule
+// of section 6.3 is checked on its own, by the body that comes out and by whether the connection may be
+// used again. Every case runs twice, a byte at a time and whole, and both runs have to agree - the
+// framing of a message spans reads, and a parser which only works on whole messages works on no network.
+class procedure TRNLHTTPResponseParser.SelfTest;
+var Parser:TRNLHTTPResponseParser;
+    Body:TRNLHTTPSelfTestBody;
+ // Feeds aText in pieces and returns how many bytes the parser took
+ function Run(const aText:TRNLRawByteString;const aHead:boolean;const aPiece:TRNLSizeInt;
+              const aCloseAtEnd:boolean):TRNLSizeInt;
+ var Offset,Size,Taken:TRNLSizeInt;
+ begin
+  Parser.Initialize(aHead);
+  Body.Data:='';
+  result:=0;
+  Offset:=1;
+  while (Offset<=length(aText)) and
+        (Parser.State<>RNL_HTTP_RESPONSE_PARSER_STATE_DONE) and
+        (Parser.State<>RNL_HTTP_RESPONSE_PARSER_STATE_FAILED) do begin
+   Size:=(length(aText)-Offset)+1;
+   if Size>aPiece then begin
+    Size:=aPiece;
+   end;
+   Taken:=Parser.Feed(aText[Offset],Size,Body.Append);
+   inc(result,Taken);
+   inc(Offset,Size);
+   if Taken<Size then begin
+    break;
+   end;
+  end;
+  if aCloseAtEnd then begin
+   Parser.ConnectionClosed;
+  end;
+ end;
+ // Both ways round, and whether the outcome was what was wanted each time
+ function Expect(const aText:TRNLRawByteString;const aHead,aCloseAtEnd:boolean;
+                 const aState:TRNLHTTPResponseParserState;const aBody:TRNLRawByteString;
+                 const aReusable:boolean):boolean;
+ var Piece:TRNLSizeInt;
+ begin
+  result:=true;
+  for Piece:=0 to 1 do begin
+   if Piece=0 then begin
+    Run(aText,aHead,1,aCloseAtEnd);
+   end else begin
+    Run(aText,aHead,65536,aCloseAtEnd);
+   end;
+   if (Parser.State<>aState) or
+      ((aState=RNL_HTTP_RESPONSE_PARSER_STATE_DONE) and ((Body.Data<>aBody) or (Parser.Reusable<>aReusable))) then begin
+    result:=false;
+   end;
+  end;
+ end;
+const Chunked=TRNLRawByteString('HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10+
+                                '4;name=value'#13#10'Wiki'#13#10'6'#13#10'pedia '#13#10'E'#13#10'in '#13#10#13#10'chunks.'#13#10+
+                                '0'#13#10'Trailer: ignored'#13#10#13#10);
+      TwoInARow=TRNLRawByteString('HTTP/1.1 200 OK'#13#10'Content-Length: 5'#13#10#13#10'hello'+
+                                  'HTTP/1.1 200 OK'#13#10'Content-Length: 0'#13#10#13#10);
+begin
+ Parser:=TRNLHTTPResponseParser.Create;
+ Body:=TRNLHTTPSelfTestBody.Create;
+ try
+
+  RNLSelfTestBegin('[HTTP] a chunked body with an extension and a trailer, a byte at a time and whole ... ');
+  if Expect(Chunked,false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'Wikipedia in '#13#10#13#10'chunks.',true) and
+     Parser.Chunked and (Parser.Header('TRANSFER-encoding')='chunked') then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] a Content-Length body ends where it says, and what follows is left for the next response ... ');
+  if Expect(TwoInARow,false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'hello',true) and
+     (Run(TwoInARow,false,65536,false)=(length(TwoInARow)-38)) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] an interim 100 Continue is read past to the real response ... ');
+  if Expect('HTTP/1.1 100 Continue'#13#10#13#10'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'ok',true) and (Parser.StatusCode=200) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] no body after HEAD, nor in a 204 or a 304, whatever Content-Length says ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 1000'#13#10#13#10,true,false,
+            RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',true) and (Parser.ContentLength=1000) and
+     Expect('HTTP/1.1 204 No Content'#13#10'Content-Length: 3'#13#10#13#10,false,false,
+            RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',true) and
+     Expect('HTTP/1.1 304 Not Modified'#13#10'Content-Length: 3'#13#10#13#10,false,false,
+            RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',true) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  // Section 6.3 item 3, the core of request smuggling: with both, Transfer-Encoding is believed and the
+  // connection is not trusted with another request
+  RNLSelfTestBegin('[HTTP] Transfer-Encoding beats Content-Length, and a connection which carried both is not reused ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 100'#13#10'Transfer-Encoding: chunked'#13#10#13#10'2'#13#10'ok'#13#10'0'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'ok',false) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] two Content-Lengths which disagree are refused, two which agree are not ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 5'#13#10'Content-Length: 6'#13#10#13#10'hello!',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 5, 6'#13#10#13#10'hello!',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 5, 5'#13#10#13#10'hello',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'hello',true) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] whitespace before the colon is refused, and a folded line is joined with a space ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Content-Length : 5'#13#10#13#10'hello',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/1.1 200 OK'#13#10'X-Long: one'#13#10#9' two'#13#10'Content-Length: 0'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',true) and
+     (Parser.Header('x-long')='one two') then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] a body with neither ends with the connection, which cannot be used again ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10#13#10'until the end',false,true,
+            RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'until the end',false) and
+     Expect('HTTP/1.1 200 OK'#13#10#13#10'until the end',false,false,
+            RNL_HTTP_RESPONSE_PARSER_STATE_BODY_UNTIL_CLOSE,'',false) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] 1.1 is kept alive unless it says close, 1.0 only when it says keep-alive ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Connection: close'#13#10'Content-Length: 0'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',false) and
+     Expect('HTTP/1.0 200 OK'#13#10'Content-Length: 0'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',false) and
+     Expect('HTTP/1.0 200 OK'#13#10'Connection: Keep-Alive'#13#10'Content-Length: 0'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'',true) and
+     Expect('HTTP/1.1 200 OK'#10'Content-Length: 2'#10#10'ok',
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_DONE,'ok',true) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+  RNLSelfTestBegin('[HTTP] a chunk size which is none, and a body cut short by the connection, are refused ... ');
+  if Expect('HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10'zz'#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10'3'#13#10'abcd'#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/1.1 200 OK'#13#10'Content-Length: 10'#13#10#13#10'abc',
+            false,true,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) and
+     Expect('HTTP/2 200 OK'#13#10#13#10,
+            false,false,RNL_HTTP_RESPONSE_PARSER_STATE_FAILED,'',false) then begin
+   RNLSelfTestSucceeded;
+  end else begin
+   RNLSelfTestFailure;
+  end;
+
+ finally
+  FreeAndNil(Body);
+  FreeAndNil(Parser);
+ end;
+end;
+
 initialization
  InitializeCRC32C;
  InitializeCRC32;
+ InitializeAESHardware;
 finalization
 end.
 

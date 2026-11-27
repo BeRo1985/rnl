@@ -75,8 +75,13 @@ __recovery/
 # RNL offline tool build artifacts. The sources are tracked and the vectors they write are
 # tracked; what they compile to is not, since none of them is needed to build or test RNL.
 /src/tools/*.ppu
+/src/tools/capturechain
 /src/tools/capturedtlsvectors
 /src/tools/dtlsprobe
 /src/tools/emsprobe
+/src/tools/makeaesgcmvectors
 /src/tools/makechainvectors
+/src/tools/makersavectors
+/src/tools/tlslive
+/src/tools/tlsprobe
 /src/tools/turnprobe

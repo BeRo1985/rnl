@@ -24,6 +24,7 @@ interface
 uses SysUtils,
      Classes,
      SyncObjs,
+     TypInfo,
      RNL,
      RNLTestFramework,
      RNLTestNetworkFaultInjector,
@@ -33,7 +34,12 @@ uses SysUtils,
      RNLTestTURNServer,
      RNLTestNetworkBottleneck,
      RNLTestCertificates,
-     RNLTestDTLSServer;
+     RNLTestAESGCMVectors,
+     RNLTestRSAVectors,
+     RNLTestRealChains,
+     RNLTestDTLSServer,
+     RNLTestTLSServer,
+     RNLTestHTTPServer;
 
 procedure RunRegressionTests;
 
@@ -4121,6 +4127,887 @@ begin
 end;
 
 // ---------------------------------------------------------------------------------------
+// AES-GCM, on the lengths the published test cases do not reach
+// ---------------------------------------------------------------------------------------
+
+// TRNLAESGCM.SelfTest carries the eight test cases of the GCM specification. Between them they meet
+// four lengths of plaintext and two of associated data, and none of the places where a GCM goes
+// wrong: one byte either side of a block, one block either side of the four the bitsliced cipher
+// encrypts at once, a padding of a single byte.
+//
+// The grid here comes from src/tools/makeaesgcmvectors.c, which computes it with OpenSSL. A round
+// trip through Encrypt and Decrypt would prove nothing of the sort - both directions share the
+// counter, the padding and GHASH, and would agree with each other however wrong all three were.
+procedure TestAESGCMAgreesWithASecondImplementation;
+const DifferentialCases=400;
+      DifferentialMaximumSize=300;
+      ThroughputSize=1 shl 22;
+var Watchdog:TRNLTestWatchdog;
+    WasInUse:boolean;
+    Pass:TRNLSizeInt;
+    Path:TRNLRawByteString;
+
+ procedure CheckKeySize(const aName:TRNLRawByteString;
+                        const aKey;const aKeySize:TRNLSizeInt;
+                        const aExpectedCipherText;
+                        const aExpectedTags;
+                        const aExpectedWrapKeyStream);
+ const PlainTextSize=SizeOf(TRNLTestAESGCMVectors.PlainText);
+       CountAssociatedDataLengths=Length(TRNLTestAESGCMVectors.AssociatedDataLengths);
+       CountPlainTextLengths=Length(TRNLTestAESGCMVectors.PlainTextLengths);
+ var GCM:TRNLAESGCM;
+     AES:TRNLAES;
+     CipherText,Recovered:array[0..PlainTextSize-1] of TRNLUInt8;
+     Tag,DamagedTag:array[0..TRNLAESGCM.TagSize-1] of TRNLUInt8;
+     CounterBlock,ExpectedCounterBlock:array[0..TRNLAES.BlockSize-1] of TRNLUInt8;
+     Zeros,KeyStream:array[0..(2*TRNLAES.BlockSize)-1] of TRNLUInt8;
+     AssociatedDataIndex,PlainTextIndex,AssociatedDataSize,Size:TRNLSizeInt;
+     CipherTextsMatch,TagsMatch,AllDecrypted,AllRefused,Encrypted:boolean;
+     Where:TRNLRawByteString;
+ begin
+
+  Check(GCM.Initialize(aKey,aKeySize),aName+': the key has to be accepted');
+
+  Check(GCM.Encrypt(CipherText,Tag,TRNLTestAESGCMVectors.Nonce,
+                    TRNLTestAESGCMVectors.AssociatedData,SizeOf(TRNLTestAESGCMVectors.AssociatedData),
+                    TRNLTestAESGCMVectors.PlainText,PlainTextSize) and
+        TRNLMemory.SecureIsEqual(CipherText,aExpectedCipherText,PlainTextSize),
+        aName+': all hundred bytes of ciphertext have to be what OpenSSL made of them - seven '+
+        'blocks, so the bitsliced cipher runs one batch of four and one of three, the last of '+
+        'them a quarter full');
+
+  CipherTextsMatch:=true;
+  TagsMatch:=true;
+  AllDecrypted:=true;
+  AllRefused:=true;
+  for AssociatedDataIndex:=0 to CountAssociatedDataLengths-1 do begin
+   AssociatedDataSize:=TRNLTestAESGCMVectors.AssociatedDataLengths[AssociatedDataIndex];
+   for PlainTextIndex:=0 to CountPlainTextLengths-1 do begin
+    Size:=TRNLTestAESGCMVectors.PlainTextLengths[PlainTextIndex];
+    Where:=TRNLRawByteString(IntToStr(AssociatedDataSize))+' bytes of associated data and '+
+           TRNLRawByteString(IntToStr(Size))+' of plaintext';
+    FillChar(CipherText,SizeOf(CipherText),#0);
+    Encrypted:=GCM.Encrypt(CipherText,Tag,TRNLTestAESGCMVectors.Nonce,
+                           TRNLTestAESGCMVectors.AssociatedData,AssociatedDataSize,
+                           TRNLTestAESGCMVectors.PlainText,Size);
+    if not (Encrypted and
+            ((Size=0) or TRNLMemory.SecureIsEqual(CipherText,aExpectedCipherText,Size))) then begin
+     CipherTextsMatch:=false;
+     Info(aName+': the ciphertext differs at '+Where);
+    end;
+    if not (Encrypted and
+            TRNLMemory.SecureIsEqual(Tag,
+                                     PRNLUInt8Array(@aExpectedTags)^[((AssociatedDataIndex*CountPlainTextLengths)+PlainTextIndex)*TRNLAESGCM.TagSize],
+                                     TRNLAESGCM.TagSize)) then begin
+     TagsMatch:=false;
+     Info(aName+': the tag differs at '+Where);
+    end;
+    FillChar(Recovered,SizeOf(Recovered),#0);
+    if not (GCM.Decrypt(Recovered,TRNLTestAESGCMVectors.Nonce,Tag,
+                        TRNLTestAESGCMVectors.AssociatedData,AssociatedDataSize,
+                        CipherText,Size) and
+            ((Size=0) or TRNLMemory.SecureIsEqual(Recovered,TRNLTestAESGCMVectors.PlainText,Size))) then begin
+     AllDecrypted:=false;
+     Info(aName+': the plaintext did not come back at '+Where);
+    end;
+    Move(Tag,DamagedTag,SizeOf(Tag));
+    DamagedTag[0]:=DamagedTag[0] xor 1;
+    if GCM.Decrypt(Recovered,TRNLTestAESGCMVectors.Nonce,DamagedTag,
+                   TRNLTestAESGCMVectors.AssociatedData,AssociatedDataSize,
+                   CipherText,Size) then begin
+     AllRefused:=false;
+     Info(aName+': a damaged tag was accepted at '+Where);
+    end;
+   end;
+  end;
+  Check(CipherTextsMatch,
+        aName+': at every length the ciphertext has to be the front of the hundred byte one, '+
+        'because counter mode does not depend on how much follows');
+  Check(TagsMatch,
+        aName+': and every one of the seventy two tags has to be the one OpenSSL computed, which '+
+        'is what holds the padding of both inputs and the length block to account at once');
+  Check(AllDecrypted,aName+': every one of them has to decrypt back to the plaintext');
+  Check(AllRefused,aName+': and every one has to be refused once a bit of its tag is turned over');
+
+  // GCM's inc32 wraps within the last four bytes of the counter block. A counter which carried into
+  // the nonce instead would only show after four billion blocks of one message, so this goes to the
+  // cipher directly with the counter already at the edge.
+  Check(AES.Initialize(aKey,aKeySize),aName+': the key has to be accepted by the cipher as well');
+  Move(TRNLTestAESGCMVectors.Nonce,CounterBlock[0],TRNLAESGCM.NonceSize);
+  FillChar(CounterBlock[TRNLAESGCM.NonceSize],4,#$ff);
+  Move(TRNLTestAESGCMVectors.Nonce,ExpectedCounterBlock[0],TRNLAESGCM.NonceSize);
+  TRNLMemoryAccess.StoreBigEndianUInt32(ExpectedCounterBlock[TRNLAESGCM.NonceSize],1);
+  FillChar(Zeros,SizeOf(Zeros),#0);
+  AES.CounterMode(KeyStream,Zeros,SizeOf(Zeros),CounterBlock);
+  Check(TRNLMemory.SecureIsEqual(KeyStream,aExpectedWrapKeyStream,SizeOf(KeyStream)) and
+        TRNLMemory.SecureIsEqual(CounterBlock,ExpectedCounterBlock,SizeOf(CounterBlock)),
+        aName+': a counter at ffffffff has to come round to zero with the nonce in front of it '+
+        'unchanged, and the block handed back has to name the next unused counter');
+
+  GCM.Clear;
+  AES.Clear;
+
+ end;
+
+
+ // The hardware path against the bitsliced one, on inputs neither of them chose: a key, a nonce and
+ // lengths drawn from a fixed seed. Every length up to three hundred bytes is met at least once, with
+ // associated data of every length up to fifty. Where the processor has no hardware path, both runs
+ // are the bitsliced one and the check says nothing - which the info line then says instead.
+ procedure CheckHardwareAgreesWithBitsliced;
+ var State:TRNLUInt64;
+     Key:array[0..31] of TRNLUInt8;
+     Nonce:array[0..TRNLAESGCM.NonceSize-1] of TRNLUInt8;
+     AssociatedData:array[0..49] of TRNLUInt8;
+     PlainText,HardwareCipherText,BitslicedCipherText:array[0..DifferentialMaximumSize-1] of TRNLUInt8;
+     HardwareTag,BitslicedTag:array[0..TRNLAESGCM.TagSize-1] of TRNLUInt8;
+     GCM:TRNLAESGCM;
+     CaseIndex,Index,KeySize,AssociatedDataSize,Size:TRNLSizeInt;
+     AllAgree:boolean;
+  function NextByte:TRNLUInt8;
+  begin
+   // Marsaglia's xorshift64, which is all a fixed seed needs to be. Shifts rather than a
+   // multiplication, because the overflow checks this suite is built with would trap the wrap a
+   // linear congruential generator lives on.
+   State:=State xor (State shl 13);
+   State:=State xor (State shr 7);
+   State:=State xor (State shl 17);
+   result:=TRNLUInt8(State shr 56);
+  end;
+ begin
+  State:=TRNLUInt64($5eed1234deadbeef);
+  AllAgree:=true;
+  for CaseIndex:=0 to DifferentialCases-1 do begin
+   if (CaseIndex and 1)=0 then begin
+    KeySize:=16;
+   end else begin
+    KeySize:=32;
+   end;
+   for Index:=0 to KeySize-1 do begin
+    Key[Index]:=NextByte;
+   end;
+   for Index:=0 to SizeOf(Nonce)-1 do begin
+    Nonce[Index]:=NextByte;
+   end;
+   AssociatedDataSize:=CaseIndex mod (SizeOf(AssociatedData)+1);
+   for Index:=0 to AssociatedDataSize-1 do begin
+    AssociatedData[Index]:=NextByte;
+   end;
+   Size:=CaseIndex mod (DifferentialMaximumSize+1);
+   for Index:=0 to Size-1 do begin
+    PlainText[Index]:=NextByte;
+   end;
+   TRNLAES.UseHardware(false);
+   if not (GCM.Initialize(Key,KeySize) and
+           GCM.Encrypt(BitslicedCipherText,BitslicedTag,Nonce,AssociatedData,AssociatedDataSize,
+                       PlainText,Size)) then begin
+    AllAgree:=false;
+   end;
+   TRNLAES.UseHardware(true);
+   if not (GCM.Initialize(Key,KeySize) and
+           GCM.Encrypt(HardwareCipherText,HardwareTag,Nonce,AssociatedData,AssociatedDataSize,
+                       PlainText,Size)) then begin
+    AllAgree:=false;
+   end;
+   if not (((Size=0) or TRNLMemory.SecureIsEqual(HardwareCipherText,BitslicedCipherText,Size)) and
+           TRNLMemory.SecureIsEqual(HardwareTag,BitslicedTag,SizeOf(HardwareTag))) then begin
+    AllAgree:=false;
+    Info('the two paths disagree at a key of '+TRNLRawByteString(IntToStr(KeySize))+' bytes, '+
+         TRNLRawByteString(IntToStr(AssociatedDataSize))+' bytes of associated data and '+
+         TRNLRawByteString(IntToStr(Size))+' of plaintext');
+   end;
+  end;
+  GCM.Clear;
+  if TRNLAES.HardwareAvailable then begin
+   Info('this processor has the hardware path, so the hardware and the bitsliced path were held '+
+        'against each other');
+  end else begin
+   Info('this processor has no hardware path, so both runs below were the bitsliced one and the '+
+        'agreement check is empty here');
+  end;
+  Check(AllAgree,
+        TRNLRawByteString(IntToStr(DifferentialCases))+' messages from a fixed seed have to come out '+
+        'byte for byte the same on the hardware path as on the bitsliced one, ciphertext and tag');
+ end;
+
+ // Not a check: a timing is not something a test can hold a machine to. It goes in the log because
+ // the difference between the two paths is the whole reason the hardware one exists.
+ procedure ReportThroughput;
+ var Buffer:TRNLUInt8DynamicArray;
+     Tag:array[0..TRNLAESGCM.TagSize-1] of TRNLUInt8;
+     GCM:TRNLAESGCM;
+     Instance:TRNLInstance;
+     Start:TRNLTime;
+     Elapsed:TRNLInt64;
+     UseIt:boolean;
+     Text:TRNLRawByteString;
+ begin
+  Instance:=TRNLInstance.Create;
+  try
+   SetLength(Buffer,ThroughputSize);
+   FillChar(Buffer[0],ThroughputSize,#$5a);
+   Text:='';
+   for UseIt:=false to true do begin
+    TRNLAES.UseHardware(UseIt);
+    if UseIt and not TRNLAES.HardwareInUse then begin
+     break;
+    end;
+    GCM.Initialize(TRNLTestAESGCMVectors.Key128,SizeOf(TRNLTestAESGCMVectors.Key128));
+    Start:=Instance.Time;
+    GCM.Encrypt(Buffer[0],Tag,TRNLTestAESGCMVectors.Nonce,Tag,0,Buffer[0],ThroughputSize);
+    Elapsed:=TRNLTime.RelativeDifference(Instance.Time,Start);
+    if Elapsed<1 then begin
+     Elapsed:=1;
+    end;
+    if UseIt then begin
+     Text:=Text+', hardware ';
+    end else begin
+     Text:=Text+'bitsliced ';
+    end;
+    Text:=Text+TRNLRawByteString(IntToStr((TRNLInt64(ThroughputSize)*1000) div (Elapsed*1048576)))+
+          ' MB/s';
+   end;
+   GCM.Clear;
+   Info('aes-128-gcm throughput: '+Text);
+  finally
+   FreeAndNil(Instance);
+  end;
+ end;
+
+begin
+
+ TestBegin('aes-gcm agrees with a second implementation on the lengths the published vectors miss');
+ Watchdog:=TRNLTestWatchdog.Create('aes-gcm',120000);
+ WasInUse:=TRNLAES.HardwareInUse;
+ try
+
+  // If switching the hardware off did nothing, every pass below that claims to be the bitsliced
+  // path would quietly be the hardware one, and the bitsliced path would go untested while
+  // everything stayed green
+  TRNLAES.UseHardware(false);
+  Check(not TRNLAES.HardwareInUse,
+        'switching the hardware path off has to take effect, or nothing here tests the bitsliced one');
+
+  // The grid on both paths: the bitsliced one forced, then the default. Without hardware the second
+  // pass repeats the first, and the number of checks stays the same everywhere.
+  for Pass:=0 to 1 do begin
+   TRNLAES.UseHardware(Pass<>0);
+   if TRNLAES.HardwareInUse then begin
+    Path:='hardware';
+   end else begin
+    Path:='bitsliced';
+   end;
+   CheckKeySize('aes-128-gcm, '+Path,
+                TRNLTestAESGCMVectors.Key128,SizeOf(TRNLTestAESGCMVectors.Key128),
+                TRNLTestAESGCMVectors.CipherText128,
+                TRNLTestAESGCMVectors.Tags128,
+                TRNLTestAESGCMVectors.WrapKeyStream128);
+   CheckKeySize('aes-256-gcm, '+Path,
+                TRNLTestAESGCMVectors.Key256,SizeOf(TRNLTestAESGCMVectors.Key256),
+                TRNLTestAESGCMVectors.CipherText256,
+                TRNLTestAESGCMVectors.Tags256,
+                TRNLTestAESGCMVectors.WrapKeyStream256);
+  end;
+
+  CheckHardwareAgreesWithBitsliced;
+  ReportThroughput;
+
+ finally
+  TRNLAES.UseHardware(WasInUse);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// ---------------------------------------------------------------------------------------
+// RSA signatures, at every size a client meets and at the ones which are edges
+// ---------------------------------------------------------------------------------------
+
+// TRNLRSA.SelfTest carries RFC 8448, which is one 1024 bit key. The vectors here come from
+// src/tools/makersavectors.c, signed by OpenSSL: 2048, 4096 and 8192 bits, 2049 bits - where the PSS
+// encoding is a byte shorter than the modulus - and a key with e = 3. And four signatures made with the
+// raw private operation on encodings built by hand, each of which one particular kind of lax verifier
+// accepts.
+procedure TestRSAAgreesWithASecondImplementation;
+var Watchdog:TRNLTestWatchdog;
+    Instance:TRNLInstance;
+    SHA256Digest:TRNLSHA256Hash;
+    SHA384Digest:TRNLSHA384Hash;
+    SHA512Digest:TRNLSHA512Hash;
+
+ procedure CheckKey(const aName:TRNLRawByteString;const aBits:TRNLSizeInt;
+                    const aModulus;const aModulusSize:TRNLSizeInt;const aExponent:TRNLUInt32;
+                    const aPKCS1SHA256,aPKCS1SHA384,aPKCS1SHA512;
+                    const aPSSSHA256,aPSSSHA384;const aPSSSHA512:PRNLUInt8Array);
+ var Key:TRNLRSAPublicKey;
+     Exponent:array[0..3] of TRNLUInt8;
+     Start:TRNLTime;
+     Elapsed:TRNLInt64;
+ begin
+  TRNLMemoryAccess.StoreBigEndianUInt32(Exponent[0],aExponent);
+  Start:=Instance.Time;
+  Check(Key.Initialize(aModulus,aModulusSize,Exponent,SizeOf(Exponent)) and
+        (Key.ModulusBits=aBits) and (Key.ModulusSize=aModulusSize) and (Key.Exponent=aExponent),
+        aName+': the key has to be accepted, with the size and the exponent it has');
+  Check(TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),aPKCS1SHA256,aModulusSize) and
+        TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA384,SHA384Digest,SizeOf(SHA384Digest),aPKCS1SHA384,aModulusSize) and
+        TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA512,SHA512Digest,SizeOf(SHA512Digest),aPKCS1SHA512,aModulusSize),
+        aName+': the three PKCS#1 v1.5 signatures OpenSSL made, over SHA-256, SHA-384 and SHA-512, have to verify');
+  Check(TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),aPSSSHA256,aModulusSize) and
+        TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA384,SHA384Digest,SizeOf(SHA384Digest),SizeOf(SHA384Digest),aPSSSHA384,aModulusSize) and
+        ((not assigned(aPSSSHA512)) or
+         TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA512,SHA512Digest,SizeOf(SHA512Digest),SizeOf(SHA512Digest),aPSSSHA512^[0],aModulusSize)),
+        aName+': and so do the PSS ones, each with a salt as long as its digest');
+  Check((not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),aPKCS1SHA256,aModulusSize)) and
+        (not TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),aPSSSHA256,aModulusSize)) and
+        (not TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA384,SHA384Digest,SizeOf(SHA384Digest),aPKCS1SHA512,aModulusSize)) and
+        (not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA384,SHA384Digest,SizeOf(SHA384Digest),SizeOf(SHA384Digest),aPSSSHA256,aModulusSize)),
+        aName+': and none of them passes for the other scheme or the other digest');
+  Elapsed:=TRNLTime.RelativeDifference(Instance.Time,Start);
+  Info(aName+': key setup and all of its verifications in '+TRNLRawByteString(IntToStr(Elapsed))+' ms');
+  Key.Clear;
+ end;
+
+ procedure CheckCrafted;
+ var Key:TRNLRSAPublicKey;
+     Exponent:array[0..3] of TRNLUInt8;
+ begin
+  TRNLMemoryAccess.StoreBigEndianUInt32(Exponent[0],TRNLTestRSAVectors.Key2048Exponent);
+  Key.Initialize(TRNLTestRSAVectors.Key2048Modulus,SizeOf(TRNLTestRSAVectors.Key2048Modulus),
+                 Exponent,SizeOf(Exponent));
+  Check(not TRNLRSA.VerifyPKCS1v15(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),
+                                   TRNLTestRSAVectors.CraftedPKCS1WithoutNull,
+                                   SizeOf(TRNLTestRSAVectors.CraftedPKCS1WithoutNull)),
+        'a PKCS#1 v1.5 signature whose DigestInfo leaves out the NULL parameters has to be refused: '+
+        'it is a different encoding, and OpenSSL, BoringSSL and Go refuse it too');
+  Check(not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),
+                              TRNLTestRSAVectors.CraftedPSSWrongTrailer,
+                              SizeOf(TRNLTestRSAVectors.CraftedPSSWrongTrailer)),
+        'a PSS encoding which ends in 0xbb rather than 0xbc has to be refused, everything else about '+
+        'it being genuine');
+  // Step 9 of EMSA-PSS-VERIFY clears the bit above emBits after unmasking, so without step 6, which
+  // checks it before, this malleated copy of a genuine signature would go through
+  Check(not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),
+                              TRNLTestRSAVectors.CraftedPSSTopBitSet,
+                              SizeOf(TRNLTestRSAVectors.CraftedPSSTopBitSet)),
+        'a PSS encoding with the bit above emBits set has to be refused, although unmasking would '+
+        'clear that bit and leave a genuine signature behind');
+  // Both of these are honest PSS signatures, only with a salt of the wrong length, and the second
+  // half of each check says so: with the length they were made with they do verify
+  Check((not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),
+                               TRNLTestRSAVectors.CraftedPSSNoSalt,
+                               SizeOf(TRNLTestRSAVectors.CraftedPSSNoSalt))) and
+        TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),0,
+                          TRNLTestRSAVectors.CraftedPSSNoSalt,
+                          SizeOf(TRNLTestRSAVectors.CraftedPSSNoSalt)),
+        'a PSS signature without a salt has to be refused where the salt has to be as long as the '+
+        'digest, and accepted where none was asked for');
+  Check((not TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),SizeOf(SHA256Digest),
+                               TRNLTestRSAVectors.CraftedPSSShortSalt,
+                               SizeOf(TRNLTestRSAVectors.CraftedPSSShortSalt))) and
+        TRNLRSA.VerifyPSS(Key,RNL_RSA_HASH_SHA256,SHA256Digest,SizeOf(SHA256Digest),20,
+                          TRNLTestRSAVectors.CraftedPSSShortSalt,
+                          SizeOf(TRNLTestRSAVectors.CraftedPSSShortSalt)),
+        'and the same for a salt of twenty bytes: the length is the caller''s to say, never the '+
+        'encoding''s');
+  Key.Clear;
+ end;
+
+ // Every real chain here is signed with SHA-256, so a certificate verifier which took the digest
+ // from anywhere but the certificate's own algorithm would pass all of them. These two are signed
+ // with SHA-384 and SHA-512 by the 2048 bit key, each by itself.
+ procedure CheckCertificateDigests;
+ var Certificate384,Certificate512,Certificate1:TRNLX509Certificate;
+     Mismatched:array[0..SizeOf(TRNLTestRSAVectors.CertificateSHA1)-1] of TRNLUInt8;
+ begin
+  Check(Certificate384.Parse(TRNLTestRSAVectors.CertificateSHA384,SizeOf(TRNLTestRSAVectors.CertificateSHA384)) and
+        Certificate512.Parse(TRNLTestRSAVectors.CertificateSHA512,SizeOf(TRNLTestRSAVectors.CertificateSHA512)) and
+        (Certificate384.SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA384) and
+        (Certificate512.SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_RSA_PKCS1_SHA512),
+        'certificates signed with sha384WithRSAEncryption and sha512WithRSAEncryption have to parse as '+
+        'such');
+  Check(TRNLX509.VerifySignature(Certificate384,Certificate384) and
+        TRNLX509.VerifySignature(Certificate512,Certificate512),
+        'and each has to verify under its own key, with the digest its algorithm names');
+
+  // Old roots sign themselves with SHA-1. Their own signature cannot be checked here and need not
+  // be, since a root is trusted for being in the store - but their key has to be usable, or every
+  // chain below them fails. Certificate384 is signed by the very same key.
+  Check(Certificate1.Parse(TRNLTestRSAVectors.CertificateSHA1,SizeOf(TRNLTestRSAVectors.CertificateSHA1)) and
+        (Certificate1.SignatureAlgorithm=RNL_X509_SIGNATURE_ALGORITHM_UNSUPPORTED) and
+        Certificate1.HasRSAPublicKey and
+        (not TRNLX509.VerifySignature(Certificate1,Certificate1)) and
+        TRNLX509.VerifySignature(Certificate384,Certificate1),
+        'a certificate signed with sha1WithRSAEncryption has to parse, its own signature has to be '+
+        'refused, and its key has to verify what it signed with SHA-384');
+
+  // The algorithm inside the TBSCertificate made md5WithRSAEncryption, the one outside left at
+  // sha1WithRSAEncryption: two algorithms this code does not know, which only a comparison of the
+  // bytes tells apart. The inner identifier is the first copy of the OID in the encoding.
+  Move(TRNLTestRSAVectors.CertificateSHA1,Mismatched,SizeOf(Mismatched));
+  Check((Mismatched[20+8]=$05) and (Mismatched[20+7]=$01),
+        'the inner algorithm identifier of the SHA-1 certificate has to be where it is expected');
+  Mismatched[20+8]:=$04;
+  Check(not Certificate1.Parse(Mismatched,SizeOf(Mismatched)),
+        'and a certificate whose inner and outer algorithm differ has to be refused, even where '+
+        'this code knows neither of them');
+ end;
+
+begin
+
+ TestBegin('rsa agrees with a second implementation at every size and refuses the crafted encodings');
+ Watchdog:=TRNLTestWatchdog.Create('rsa',120000);
+ Instance:=TRNLInstance.Create;
+ try
+
+  TRNLSHA256.Process(SHA256Digest,TRNLTestRSAVectors.Message[1],Length(TRNLTestRSAVectors.Message));
+  TRNLSHA384.Process(SHA384Digest,TRNLTestRSAVectors.Message[1],Length(TRNLTestRSAVectors.Message));
+  TRNLSHA512.Process(SHA512Digest,TRNLTestRSAVectors.Message[1],Length(TRNLTestRSAVectors.Message));
+
+  CheckKey('rsa-1024',1024,TRNLTestRSAVectors.Key1024Modulus,SizeOf(TRNLTestRSAVectors.Key1024Modulus),
+           TRNLTestRSAVectors.Key1024Exponent,
+           TRNLTestRSAVectors.Key1024PKCS1SHA256,TRNLTestRSAVectors.Key1024PKCS1SHA384,TRNLTestRSAVectors.Key1024PKCS1SHA512,
+           TRNLTestRSAVectors.Key1024PSSSHA256,TRNLTestRSAVectors.Key1024PSSSHA384,nil);
+  CheckKey('rsa-2048',2048,TRNLTestRSAVectors.Key2048Modulus,SizeOf(TRNLTestRSAVectors.Key2048Modulus),
+           TRNLTestRSAVectors.Key2048Exponent,
+           TRNLTestRSAVectors.Key2048PKCS1SHA256,TRNLTestRSAVectors.Key2048PKCS1SHA384,TRNLTestRSAVectors.Key2048PKCS1SHA512,
+           TRNLTestRSAVectors.Key2048PSSSHA256,TRNLTestRSAVectors.Key2048PSSSHA384,@TRNLTestRSAVectors.Key2048PSSSHA512);
+  CheckKey('rsa-2049',2049,TRNLTestRSAVectors.Key2049Modulus,SizeOf(TRNLTestRSAVectors.Key2049Modulus),
+           TRNLTestRSAVectors.Key2049Exponent,
+           TRNLTestRSAVectors.Key2049PKCS1SHA256,TRNLTestRSAVectors.Key2049PKCS1SHA384,TRNLTestRSAVectors.Key2049PKCS1SHA512,
+           TRNLTestRSAVectors.Key2049PSSSHA256,TRNLTestRSAVectors.Key2049PSSSHA384,@TRNLTestRSAVectors.Key2049PSSSHA512);
+  CheckKey('rsa-2048 with e = 3',2048,TRNLTestRSAVectors.Key2048E3Modulus,SizeOf(TRNLTestRSAVectors.Key2048E3Modulus),
+           TRNLTestRSAVectors.Key2048E3Exponent,
+           TRNLTestRSAVectors.Key2048E3PKCS1SHA256,TRNLTestRSAVectors.Key2048E3PKCS1SHA384,TRNLTestRSAVectors.Key2048E3PKCS1SHA512,
+           TRNLTestRSAVectors.Key2048E3PSSSHA256,TRNLTestRSAVectors.Key2048E3PSSSHA384,@TRNLTestRSAVectors.Key2048E3PSSSHA512);
+  CheckKey('rsa-4096',4096,TRNLTestRSAVectors.Key4096Modulus,SizeOf(TRNLTestRSAVectors.Key4096Modulus),
+           TRNLTestRSAVectors.Key4096Exponent,
+           TRNLTestRSAVectors.Key4096PKCS1SHA256,TRNLTestRSAVectors.Key4096PKCS1SHA384,TRNLTestRSAVectors.Key4096PKCS1SHA512,
+           TRNLTestRSAVectors.Key4096PSSSHA256,TRNLTestRSAVectors.Key4096PSSSHA384,@TRNLTestRSAVectors.Key4096PSSSHA512);
+  CheckKey('rsa-8192',8192,TRNLTestRSAVectors.Key8192Modulus,SizeOf(TRNLTestRSAVectors.Key8192Modulus),
+           TRNLTestRSAVectors.Key8192Exponent,
+           TRNLTestRSAVectors.Key8192PKCS1SHA256,TRNLTestRSAVectors.Key8192PKCS1SHA384,TRNLTestRSAVectors.Key8192PKCS1SHA512,
+           TRNLTestRSAVectors.Key8192PSSSHA256,TRNLTestRSAVectors.Key8192PSSSHA384,@TRNLTestRSAVectors.Key8192PSSSHA512);
+
+  CheckCrafted;
+  CheckCertificateDigests;
+
+ finally
+  FreeAndNil(Instance);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// ---------------------------------------------------------------------------------------
+// A real RSA chain, and where its path ends
+// ---------------------------------------------------------------------------------------
+
+// The chain huggingface.co presents, captured by src/tools/capturechain.c: the leaf, Amazon RSA 2048
+// M01, and Amazon Root CA 1 cross signed by Starfield Services Root G2 - RSA throughout, and a root at
+// the end which is not the self signed one a store has. Held against the moment of the capture, so
+// that it keeps working after the leaf runs out.
+procedure TestRealRSAChainEndsAtTheFirstTrustAnchor;
+var Watchdog:TRNLTestWatchdog;
+    Chain,Roots:TRNLX509.TChainEntries;
+    DamagedLeaf:array[0..SizeOf(TRNLTestRealChains.Chain0)-1] of TRNLUInt8;
+    Leaf,Intermediate,AmazonRoot:TRNLX509Certificate;
+    Verdict:TRNLX509Verdict;
+
+ function VerdictName(const aVerdict:TRNLX509Verdict):TRNLRawByteString;
+ begin
+  result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLX509Verdict),Ord(aVerdict)));
+ end;
+
+ procedure SetRoots(const aCount:TRNLSizeInt;const aFirst,aSecond:PRNLUInt8Array;
+                    const aFirstSize,aSecondSize:TRNLSizeInt);
+ begin
+  FillChar(Roots,SizeOf(Roots),#0);
+  if aCount>0 then begin
+   Roots[0].Data:=aFirst;
+   Roots[0].Size:=aFirstSize;
+  end;
+  if aCount>1 then begin
+   Roots[1].Data:=aSecond;
+   Roots[1].Size:=aSecondSize;
+  end;
+ end;
+
+ function Verify(const aCountRoots:TRNLSizeInt;const aHostName:TRNLRawByteString;
+                 const aNow:TRNLInt64):TRNLX509Verdict;
+ var Found:TRNLX509Certificate;
+ begin
+  result:=TRNLX509.VerifyChain(Chain,TRNLTestRealChains.CountChain,Roots,aCountRoots,aHostName,aNow,Found);
+ end;
+
+begin
+
+ TestBegin('a real rsa chain verifies, and its path ends at the first trust anchor');
+ Watchdog:=TRNLTestWatchdog.Create('real rsa chain',60000);
+ try
+
+  FillChar(Chain,SizeOf(Chain),#0);
+  Chain[0].Data:=@TRNLTestRealChains.Chain0;
+  Chain[0].Size:=SizeOf(TRNLTestRealChains.Chain0);
+  Chain[1].Data:=@TRNLTestRealChains.Chain1;
+  Chain[1].Size:=SizeOf(TRNLTestRealChains.Chain1);
+  Chain[2].Data:=@TRNLTestRealChains.Chain2;
+  Chain[2].Size:=SizeOf(TRNLTestRealChains.Chain2);
+
+  // Link by link first, so that a failure below says which signature it was
+  Check(Leaf.Parse(TRNLTestRealChains.Chain0,SizeOf(TRNLTestRealChains.Chain0)) and
+        Intermediate.Parse(TRNLTestRealChains.Chain1,SizeOf(TRNLTestRealChains.Chain1)) and
+        AmazonRoot.Parse(TRNLTestRealChains.Root0,SizeOf(TRNLTestRealChains.Root0)) and
+        Leaf.HasRSAPublicKey and Intermediate.HasRSAPublicKey and AmazonRoot.HasRSAPublicKey,
+        'the leaf, the intermediate and the root all have to parse, with RSA keys');
+  Check(TRNLX509.VerifySignature(Leaf,Intermediate) and TRNLX509.VerifySignature(Intermediate,AmazonRoot),
+        'the leaf has to be signed by Amazon RSA 2048 M01, and that by Amazon Root CA 1, both with '+
+        'sha256WithRSAEncryption over 2048 bit keys');
+  Check((not TRNLX509.VerifySignature(Leaf,AmazonRoot)) and (not TRNLX509.VerifySignature(Intermediate,Leaf)),
+        'and neither signature verifies under the wrong key');
+
+  // The store holds the self signed Amazon Root CA 1, the way every system store does. The chain's
+  // third entry is a different certificate for the same name, signed by Starfield, so the path has
+  // to end one earlier, at the intermediate, which that root signed.
+  SetRoots(1,@TRNLTestRealChains.Root0,nil,SizeOf(TRNLTestRealChains.Root0),0);
+  Verdict:=Verify(1,TRNLTestRealChains.HostName,TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_ACCEPTED),
+                           'with only the self signed Amazon Root CA 1 trusted, the path has to end '+
+                           'at the intermediate rather than demand whoever cross signed the root '+
+                           'the server sent along');
+
+  // Trusting only Starfield, the path has to go all the way up through the cross signed root
+  SetRoots(1,@TRNLTestRealChains.Root1,nil,SizeOf(TRNLTestRealChains.Root1),0);
+  Verdict:=Verify(1,TRNLTestRealChains.HostName,TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_ACCEPTED),
+                           'with only Starfield Services Root G2 trusted, the same chain has to be '+
+                           'accepted along the longer path, through the cross signature');
+
+  SetRoots(2,@TRNLTestRealChains.Root0,@TRNLTestRealChains.Root1,
+           SizeOf(TRNLTestRealChains.Root0),SizeOf(TRNLTestRealChains.Root1));
+  Verdict:=Verify(2,'www.huggingface.co',TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_ACCEPTED),
+                           'the wildcard *.huggingface.co has to cover www.huggingface.co');
+  Verdict:=Verify(2,'huggingface.co.example',TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_WRONG_HOST_NAME),
+                           'and no other name');
+  Verdict:=Verify(0,TRNLTestRealChains.HostName,TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_UNTRUSTED_ROOT),
+                           'without a trusted root the chain has to be refused as untrusted');
+  Verdict:=Verify(2,TRNLTestRealChains.HostName,Leaf.NotAfter+1);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_EXPIRED),
+                           'one second after the leaf runs out it has to be refused as expired');
+
+  // One bit of the leaf's signature, which is the last thing in its encoding
+  Move(TRNLTestRealChains.Chain0,DamagedLeaf,SizeOf(DamagedLeaf));
+  DamagedLeaf[SizeOf(DamagedLeaf)-1]:=DamagedLeaf[SizeOf(DamagedLeaf)-1] xor 1;
+  Chain[0].Data:=@DamagedLeaf;
+  Verdict:=Verify(2,TRNLTestRealChains.HostName,TRNLTestRealChains.CapturedAt);
+  CheckEqualsRawByteString(VerdictName(Verdict),VerdictName(RNL_X509_VERDICT_BAD_SIGNATURE),
+                           'and a leaf with one bit of its signature turned over has to be refused '+
+                           'for its signature');
+
+ finally
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// ---------------------------------------------------------------------------------------
+// The operating system's roots
+// ---------------------------------------------------------------------------------------
+
+// What the system trusts, read the way the platform keeps it - a bundle file on Linux, crypt32's ROOT
+// store on Windows, which under wine is filled from the same bundle - and held against the real chain
+// of huggingface.co. Not hermetic in the way the rest of the suite is: it reads what this machine has
+// installed. That is the point of it, since a store which loads nothing anchors nothing.
+procedure TestSystemTrustStoreAnchorsARealChain;
+var Watchdog:TRNLTestWatchdog;
+    Store:TRNLX509TrustStore;
+    Verification:TRNLDTLSVerification;
+    Chain:TRNLX509.TChainEntries;
+    Leaf:TRNLX509Certificate;
+    Added:TRNLSizeInt;
+begin
+
+ TestBegin('the system trust store loads and anchors a real chain');
+ Watchdog:=TRNLTestWatchdog.Create('system roots',60000);
+ Store:=TRNLX509TrustStore.Create;
+ try
+
+  Added:=Store.AddSystemRoots;
+  Info(TRNLRawByteString(IntToStr(Added))+' root certificate(s) taken from the system store');
+  if Check(Added>0,'the system store has to give some roots, or nothing on this machine could ever be '+
+                   'verified') then begin
+
+   FillChar(Chain,SizeOf(Chain),#0);
+   Chain[0].Data:=@TRNLTestRealChains.Chain0;
+   Chain[0].Size:=SizeOf(TRNLTestRealChains.Chain0);
+   Chain[1].Data:=@TRNLTestRealChains.Chain1;
+   Chain[1].Size:=SizeOf(TRNLTestRealChains.Chain1);
+   Chain[2].Data:=@TRNLTestRealChains.Chain2;
+   Chain[2].Size:=SizeOf(TRNLTestRealChains.Chain2);
+
+   Verification.InitializeChain(TRNLTestRealChains.HostName,Store,TRNLTestRealChains.CapturedAt);
+   Check(Verification.VerifyLeaf(Chain,TRNLTestRealChains.CountChain,Leaf)=RNL_X509_VERDICT_ACCEPTED,
+         'and the chain of huggingface.co has to be anchored by them, as every browser anchors it');
+
+   // The same verification without the store has nothing to anchor to
+   Verification.TrustStore:=nil;
+   Check(Verification.VerifyLeaf(Chain,TRNLTestRealChains.CountChain,Leaf)=RNL_X509_VERDICT_UNTRUSTED_ROOT,
+         'while without the store the same chain has to be untrusted');
+
+  end;
+
+ finally
+  FreeAndNil(Store);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// ---------------------------------------------------------------------------------------
+// The HTTP/1.1 client, against a server on the loopback interface
+// ---------------------------------------------------------------------------------------
+
+type TRNLTestHTTPProgress=class
+      public
+       Calls:TRNLSizeInt;
+       CancelAfter:TRNLSizeInt;
+       procedure OnProgress(const aSender:TObject;const aReceived,aTotal:TRNLInt64;var aCancel:boolean);
+     end;
+
+procedure TRNLTestHTTPProgress.OnProgress(const aSender:TObject;const aReceived,aTotal:TRNLInt64;var aCancel:boolean);
+begin
+ inc(Calls);
+ if (CancelAfter>0) and (Calls>=CancelAfter) then begin
+  aCancel:=true;
+ end;
+end;
+
+function HTTPResultName(const aResult:TRNLHTTPResult):TRNLRawByteString;
+begin
+ result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLHTTPResult),Ord(aResult)));
+end;
+
+// Every path of TRNLHTTPClient which a download takes, against RNLTestHTTPServer on 127.0.0.1: keep-
+// alive, chunked and close-delimited bodies, redirects relative and across hosts, 303 and 307, a loop
+// of redirects, a body of a megabyte and its SHA-256, a resumed download, a server which stalls, a
+// progress callback which cancels, Authorization kept within a host and dropped across, and https
+// through the TLS stub with the test chain - and refused without it.
+procedure TestHTTPClientAgainstALoopbackServer;
+var Watchdog:TRNLTestWatchdog;
+    Server:TRNLTestHTTPServer;
+    Client:TRNLHTTPClient;
+    Store:TRNLX509TrustStore;
+    Progress:TRNLTestHTTPProgress;
+    Response:TRNLHTTPResponse;
+    Output:TMemoryStream;
+    Body:TStringStream;
+    Base,Text,FileName:TRNLRawByteString;
+    FileStream:TFileStream;
+    Expected:TRNLSHA256Hash;
+    Ok:boolean;
+ function Fetch(const aMethod,aPath,aHeaders:TRNLRawByteString;const aBody:TStream):TRNLRawByteString;
+ begin
+  Output.Clear;
+  Ok:=Client.Request(aMethod,Base+aPath,aHeaders,aBody,Output,Response);
+  SetLength(result,Output.Size);
+  if Output.Size>0 then begin
+   Move(Output.Memory^,result[1],Output.Size);
+  end;
+ end;
+begin
+
+ TestBegin('the http client takes every path a download takes against a loopback server');
+ Watchdog:=TRNLTestWatchdog.Create('http client',120000);
+ Server:=TRNLTestHTTPServer.Create;
+ Client:=TRNLHTTPClient.Create;
+ Store:=TRNLX509TrustStore.Create;
+ Progress:=TRNLTestHTTPProgress.Create;
+ Output:=TMemoryStream.Create;
+ try
+
+  if not Check((Server.Port<>0) and (Server.SecurePort<>0),'the loopback server has to be listening') then begin
+   exit;
+  end;
+  Base:='http://127.0.0.1:'+TRNLRawByteString(IntToStr(Server.Port));
+  Client.Timeout:=5000;
+
+  Text:=Fetch('GET','/plain','',nil);
+  Check(Ok and (Response.StatusCode=200) and (Text='Hello, world!') and (Response.ContentLength=13),
+        'a plain GET has to bring back its body and status');
+  Text:=Fetch('GET','/plain','',nil);
+  Check(Ok and (Text='Hello, world!') and (Client.CountConnectionsOpened=1) and (Server.CountAccepted=1),
+        'and a second one has to go over the same connection, kept alive');
+
+  Text:=Fetch('GET','/chunked','',nil);
+  Check(Ok and (Text='chunked hello') and (Client.CountConnectionsOpened=1),
+        'a chunked body has to come out whole, still on the same connection');
+
+  Text:=Fetch('GET','/close','',nil);
+  Check(Ok and (Text='until the connection ends'),'a body which ends with the connection has to come out whole');
+  Fetch('GET','/plain','',nil);
+  Check(Ok and (Client.CountConnectionsOpened=2),'and the next request has to open a new connection');
+
+  Text:=Fetch('GET','/redirect/3','',nil);
+  Check(Ok and (Text='redirected') and (Response.CountRedirects=3) and
+        (Response.FinalURL=Base+'/redirect/0'),
+        'three redirects have to be followed, and only the last body kept');
+  Text:=Fetch('GET','/dir/relative','',nil);
+  Check(Ok and (Text='Hello, world!') and (Response.FinalURL=Base+'/plain'),
+        'a relative Location has to be resolved against the URL it came from');
+
+  Body:=TStringStream.Create('the body');
+  try
+   Text:=Fetch('POST','/see-other','',Body);
+   Check(Ok and (Text='GET:'),'a 303 has to turn a POST into a GET without its body');
+   Text:=Fetch('POST','/temporary','',Body);
+   Check(Ok and (Text='POST:the body'),'a 307 has to keep the POST and send its body again');
+  finally
+   FreeAndNil(Body);
+  end;
+
+  Client.MaximumRedirects:=5;
+  Fetch('GET','/loop','',nil);
+  CheckEqualsRawByteString(HTTPResultName(Response.Result_),HTTPResultName(RNL_HTTP_RESULT_TOO_MANY_REDIRECTS),
+                           'a redirect to itself has to end after the limit');
+  Client.MaximumRedirects:=10;
+
+  Text:=Fetch('GET','/big','',nil);
+  TRNLSHA256.Process(Expected,TRNLTestHTTPServer.BigBody[1],RNL_TEST_HTTP_BIG_SIZE);
+  Check(Ok and (Text=TRNLTestHTTPServer.BigBody) and (Response.BodySize=RNL_TEST_HTTP_BIG_SIZE) and
+        TRNLMemory.SecureIsEqual(Response.BodySHA256,Expected,SizeOf(Expected)),
+        'a megabyte has to arrive whole, with the SHA-256 of what arrived');
+
+  // A download broken off after 300000 bytes, continued with Range
+  FileName:=TRNLRawByteString(IncludeTrailingPathDelimiter(GetTempDir(false))+'rnl-http-test-'+IntToStr(Server.Port)+'.bin');
+  FileStream:=TFileStream.Create(String(FileName),fmCreate);
+  try
+   FileStream.WriteBuffer(TRNLTestHTTPServer.BigBody[1],300000);
+  finally
+   FreeAndNil(FileStream);
+  end;
+  try
+   Ok:=Client.Download(Base+'/range',String(FileName),Response,true);
+   Text:='';
+   FileStream:=TFileStream.Create(String(FileName),fmOpenRead or fmShareDenyNone);
+   try
+    SetLength(Text,FileStream.Size);
+    if FileStream.Size>0 then begin
+     FileStream.ReadBuffer(Text[1],FileStream.Size);
+    end;
+   finally
+    FreeAndNil(FileStream);
+   end;
+   Check(Ok and (Response.StatusCode=206) and (Text=TRNLTestHTTPServer.BigBody) and
+         (Response.BodySize=RNL_TEST_HTTP_BIG_SIZE) and
+         TRNLMemory.SecureIsEqual(Response.BodySHA256,Expected,SizeOf(Expected)),
+         'a resumed download has to continue where the file ended, with the SHA-256 of the whole file');
+   Ok:=Client.Download(Base+'/range',String(FileName),Response,true);
+   Check(Ok and (Response.StatusCode=416) and (Response.BodySize=RNL_TEST_HTTP_BIG_SIZE) and
+         TRNLMemory.SecureIsEqual(Response.BodySHA256,Expected,SizeOf(Expected)),
+         'and resuming a complete file has to say so, with the hash of what is there');
+   // A server which ignores Range sends the whole file, which has to replace the part, not follow it
+   FileStream:=TFileStream.Create(String(FileName),fmCreate);
+   try
+    FileStream.WriteBuffer(TRNLTestHTTPServer.BigBody[1],300000);
+   finally
+    FreeAndNil(FileStream);
+   end;
+   Ok:=Client.Download(Base+'/big',String(FileName),Response,true);
+   FileStream:=TFileStream.Create(String(FileName),fmOpenRead or fmShareDenyNone);
+   try
+    Check(Ok and (Response.StatusCode=200) and (FileStream.Size=RNL_TEST_HTTP_BIG_SIZE) and
+          TRNLMemory.SecureIsEqual(Response.BodySHA256,Expected,SizeOf(Expected)),
+          'a server which ignores the range has to have its whole file replace the part');
+   finally
+    FreeAndNil(FileStream);
+   end;
+   Ok:=Client.Download(Base+'/range-wrong',String(FileName)+'.part',Response,false);
+   DeleteFile(String(FileName)+'.part');
+   FileStream:=TFileStream.Create(String(FileName),fmCreate);
+   try
+    FileStream.WriteBuffer(TRNLTestHTTPServer.BigBody[1],300000);
+   finally
+    FreeAndNil(FileStream);
+   end;
+   Ok:=Client.Download(Base+'/range-wrong',String(FileName),Response,true);
+   CheckEqualsRawByteString(HTTPResultName(Response.Result_),HTTPResultName(RNL_HTTP_RESULT_RANGE_MISMATCH),
+                            'and one which answers with another range than was asked for has to be refused');
+  finally
+   DeleteFile(String(FileName));
+  end;
+
+  // The server drops a connection the client keeps for reuse; the next request finds it closed and has
+  // to try once more on a fresh one
+  Fetch('GET','/then-drop','',nil);
+  Text:=Fetch('GET','/plain','',nil);
+  Check(Ok and (Text='Hello, world!'),
+        'a request on a kept connection which the server has closed in the meantime has to succeed on a '+
+        'fresh one');
+
+  Client.Timeout:=300;
+  Fetch('GET','/stall','',nil);
+  CheckEqualsRawByteString(HTTPResultName(Response.Result_),HTTPResultName(RNL_HTTP_RESULT_TIMEOUT),
+                           'a server which stalls in the middle of a body has to run into the timeout');
+  Client.Timeout:=5000;
+
+  Progress.CancelAfter:=2;
+  Client.OnProgress:=Progress.OnProgress;
+  Fetch('GET','/big','',nil);
+  Client.OnProgress:=nil;
+  CheckEqualsRawByteString(HTTPResultName(Response.Result_),HTTPResultName(RNL_HTTP_RESULT_CANCELLED),
+                           'a progress callback which says cancel has to end the request');
+
+  // other.test is the same server under another name
+  Client.MapHost('other.test','127.0.0.1');
+  Fetch('GET','/to-same','Authorization: Bearer secret'#13#10,nil);
+  Check(Ok and (Pos(TRNLRawByteString('Authorization: Bearer secret'),Server.LastHeaders)>0),
+        'Authorization has to be kept across a redirect within the same host');
+  Fetch('GET','/to-other/x','Authorization: Bearer secret'#13#10,nil);
+  Check(Ok and (Response.CountRedirects=1) and (Pos(TRNLRawByteString('Authorization'),Server.LastHeaders)=0),
+        'and dropped across a redirect to another host');
+
+  // https through the TLS stub, under the test chain's name
+  Client.MapHost(RNL_TEST_CERTIFICATE_HOST_NAME,'127.0.0.1');
+  Store.Add(TRNLTestCertificates.Root,SizeOf(TRNLTestCertificates.Root));
+  Client.UseTrustStore(Store);
+  Output.Clear;
+  Ok:=Client.Get('https://'+RNL_TEST_CERTIFICATE_HOST_NAME+':'+TRNLRawByteString(IntToStr(Server.SecurePort))+'/plain',
+                 Output,Response);
+  Check(Ok and (Response.StatusCode=200) and (Output.Size=13),
+        'https has to work through the TLS stub, with the certificate checked against the test root');
+  Client.CloseIdleConnection;
+
+  Client.UseTrustStore(nil);
+  Store.Clear;
+  Client.UseTrustStore(Store);
+  Output.Clear;
+  Ok:=Client.Get('https://'+RNL_TEST_CERTIFICATE_HOST_NAME+':'+TRNLRawByteString(IntToStr(Server.SecurePort))+'/plain',
+                 Output,Response);
+  Check((not Ok) and (Response.Result_=RNL_HTTP_RESULT_TLS_FAILED) and
+        (Response.TLSFailure=RNL_DTLS12_CLIENT_FAILURE_BAD_CERTIFICATE) and
+        (Response.CertificateVerdict=RNL_X509_VERDICT_UNTRUSTED_ROOT),
+        'and be refused, as an untrusted root, without it');
+
+ finally
+  FreeAndNil(Output);
+  FreeAndNil(Progress);
+  FreeAndNil(Client);
+  FreeAndNil(Store);
+  FreeAndNil(Server);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// ---------------------------------------------------------------------------------------
 // The certificate chain, on the cases a real one cannot give
 // ---------------------------------------------------------------------------------------
 
@@ -5659,6 +6546,262 @@ end;
 
 // ---------------------------------------------------------------------------------------
 // A relay one owns oneself: pinning instead of a chain
+// ---------------------------------------------------------------------------------------
+// TLS 1.3 over a stream, against a server stub which can be wrong on purpose
+// ---------------------------------------------------------------------------------------
+
+function TLS13StateName(const aState:TRNLTLS13ClientState):TRNLRawByteString;
+begin
+ result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLTLS13ClientState),Ord(aState)));
+end;
+
+function TLS13FailureName(const aFailure:TRNLDTLS12ClientFailure):TRNLRawByteString;
+begin
+ result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLDTLS12ClientFailure),Ord(aFailure)));
+end;
+
+function TLS13BehaviourName(const aBehaviour:TRNLTestTLS13ServerBehaviour):TRNLRawByteString;
+begin
+ result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLTestTLS13ServerBehaviour),Ord(aBehaviour)));
+end;
+
+// Moves bytes both ways until neither side has anything left, aChunkSize at a time. A chunk of one
+// byte is what makes every record and every handshake message arrive in pieces, which a client that
+// only ever looked at whole reads would never survive.
+procedure TLS13Exchange(const aClient:TRNLTLS13Client;const aServer:TRNLTestTLS13Server;
+                        const aChunkSize:TRNLSizeInt);
+var Buffer:array[0..65535] of TRNLUInt8;
+    Size,Limit:TRNLSizeInt;
+    Moved:boolean;
+begin
+ Limit:=aChunkSize;
+ if (Limit<1) or (Limit>SizeOf(Buffer)) then begin
+  Limit:=SizeOf(Buffer);
+ end;
+ repeat
+  Moved:=false;
+  while aClient.OutgoingSize>0 do begin
+   Size:=aClient.PopOutgoing(Buffer,Limit);
+   aServer.ProcessIncoming(Buffer,Size);
+   Moved:=true;
+  end;
+  while aServer.OutgoingSize>0 do begin
+   Size:=aServer.PopOutgoing(Buffer,Limit);
+   aClient.ProcessIncoming(Buffer,Size);
+   Moved:=true;
+  end;
+ until not Moved;
+end;
+
+function TLS13PopAll(const aClient:TRNLTLS13Client):TRNLRawByteString;
+var Size:TRNLSizeInt;
+begin
+ result:='';
+ Size:=aClient.ApplicationDataSize;
+ if Size>0 then begin
+  SetLength(result,Size);
+  aClient.PopApplicationData(result[1],Size);
+ end;
+end;
+
+procedure TLS13ChainVerification(out aVerification:TRNLDTLSVerification);
+var Roots:TRNLX509.TChainEntries;
+begin
+ FillChar(Roots,SizeOf(Roots),#0);
+ Roots[0].Data:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.Root[0]));
+ Roots[0].Size:=SizeOf(TRNLTestCertificates.Root);
+ aVerification.InitializeChain(RNL_TEST_CERTIFICATE_HOST_NAME,Roots,1,RNL_TEST_CERTIFICATE_NOW);
+end;
+
+// Every honest server, each delivered in whole pieces, and the plainest one also a byte at a time
+// and seven bytes at a time. Then application data both ways, and close_notify both ways.
+procedure TestTLS13HandshakeCompletesAgainstEveryHonestServer;
+var Watchdog:TRNLTestWatchdog;
+    RandomGenerator:TRNLRandomGenerator;
+    Verification:TRNLDTLSVerification;
+
+ procedure Run(const aBehaviour:TRNLTestTLS13ServerBehaviour;const aChunkSize:TRNLSizeInt;
+               const aCipherSuite:TRNLUInt16);
+ var Client:TRNLTLS13Client;
+     Server:TRNLTestTLS13Server;
+     Name:TRNLRawByteString;
+     Data:TRNLRawByteString;
+ begin
+  Name:=TLS13BehaviourName(aBehaviour)+' in pieces of '+TRNLRawByteString(IntToStr(aChunkSize));
+  Server:=TRNLTestTLS13Server.Create(aBehaviour,RandomGenerator);
+  Client:=TRNLTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification,
+                                 RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED);
+  try
+   Client.Start;
+   TLS13Exchange(Client,Server,aChunkSize);
+   if not CheckEqualsRawByteString(TLS13StateName(Client.State),
+                                   TLS13StateName(RNL_TLS13_CLIENT_STATE_ESTABLISHED),
+                                   Name+': the handshake has to complete') then begin
+    Info(Name+': failure '+TLS13FailureName(Client.Failure)+', alert sent '+
+         TRNLRawByteString(IntToStr(Client.SentAlertDescription))+', alert received '+
+         TRNLRawByteString(IntToStr(Client.AlertDescription)));
+    exit;
+   end;
+   Check(Server.HandshakeComplete and not Server.SawFailure,
+         Name+': and the server has to have taken the client''s Finished without objection');
+   CheckEqualsInt64(Client.CipherSuite,aCipherSuite,Name+': the suite has to be the server''s choice');
+   CheckEqualsRawByteString(Client.Protocol,RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED,
+                            Name+': and the protocol the one ALPN settled on');
+
+   case aBehaviour of
+    RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE:begin
+     Check((Server.CountClientHellos=2) and Server.ClientHelloHadCookie,
+           Name+': the retry has to have been answered with a second ClientHello carrying the cookie');
+    end;
+    RNL_TEST_TLS13_SERVER_REQUESTS_CLIENT_CERTIFICATE:begin
+     Check(Server.ClientSentEmptyCertificate,
+           Name+': a client without a certificate has to say so with an empty one, in the transcript '+
+           'its Finished was then checked against');
+    end;
+    else begin
+     // Nothing beyond the handshake itself to look at for the others
+    end;
+   end;
+
+   Data:='a request from the client, '+Name;
+   Client.Send(Data[1],length(Data));
+   TLS13Exchange(Client,Server,aChunkSize);
+   CheckEqualsRawByteString(Server.TakeReceived,Data,Name+': application data has to reach the server');
+
+   if aBehaviour=RNL_TEST_TLS13_SERVER_TICKET_AND_KEY_UPDATE then begin
+    Check((Client.KeyUpdatesReceived=1) and Server.ClientAnsweredKeyUpdate,
+          Name+': the KeyUpdate has to have been taken, and answered because it asked to be');
+    Data:='and after the update, '+Name;
+    Client.Send(Data[1],length(Data));
+    TLS13Exchange(Client,Server,aChunkSize);
+    CheckEqualsRawByteString(Server.TakeReceived,Data,
+                             Name+': and what the client writes after it has to be under its new keys');
+   end;
+
+   Data:='a response from the server, '+Name;
+   Server.Send(Data);
+   TLS13Exchange(Client,Server,aChunkSize);
+   CheckEqualsRawByteString(TLS13PopAll(Client),Data,Name+': and the server''s has to reach the client');
+
+   Client.Close;
+   TLS13Exchange(Client,Server,aChunkSize);
+   Check(Server.ClientClosed,Name+': the client''s close_notify has to arrive');
+   Server.SendCloseNotify;
+   TLS13Exchange(Client,Server,aChunkSize);
+   CheckEqualsRawByteString(TLS13StateName(Client.State),TLS13StateName(RNL_TLS13_CLIENT_STATE_CLOSED),
+                            Name+': and the server''s has to close the client''s side');
+  finally
+   FreeAndNil(Client);
+   FreeAndNil(Server);
+  end;
+ end;
+
+begin
+
+ TestBegin('the TLS 1.3 handshake completes against every server which plays fair');
+ Watchdog:=TRNLTestWatchdog.Create('tls13 honest',120000);
+ RandomGenerator:=TRNLRandomGenerator.Create;
+ try
+
+  TLS13ChainVerification(Verification);
+
+  Run(RNL_TEST_TLS13_SERVER_CORRECT,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_CORRECT,7,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_CORRECT,1,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_CHACHA20,65536,TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_AES256,65536,TRNLTLS13CipherSuite.AES_256_GCM_SHA384);
+  Run(RNL_TEST_TLS13_SERVER_SECP256R1,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_ONE_BYTE_RECORDS,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_PADDED_RECORDS,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_REQUESTS_CLIENT_CERTIFICATE,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+  Run(RNL_TEST_TLS13_SERVER_TICKET_AND_KEY_UPDATE,65536,TRNLTLS13CipherSuite.AES_128_GCM_SHA256);
+
+ finally
+  FreeAndNil(RandomGenerator);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
+// Every broken server, and for each the reason the client gives and the alert it sends. The alert
+// is held against what arrived at the stub, not only against what the client says it sent - an
+// alert queued under the wrong keys would look the same from the client's side.
+procedure TestTLS13HandshakeRefusesEveryBrokenServer;
+var Watchdog:TRNLTestWatchdog;
+    RandomGenerator:TRNLRandomGenerator;
+    Verification:TRNLDTLSVerification;
+
+ procedure Expect(const aBehaviour:TRNLTestTLS13ServerBehaviour;
+                  const aFailure:TRNLDTLS12ClientFailure;
+                  const aAlert:TRNLUInt8);
+ var Client:TRNLTLS13Client;
+     Server:TRNLTestTLS13Server;
+     Name:TRNLRawByteString;
+ begin
+  Name:=TLS13BehaviourName(aBehaviour);
+  Server:=TRNLTestTLS13Server.Create(aBehaviour,RandomGenerator);
+  Client:=TRNLTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification,
+                                 RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED);
+  try
+   Client.Start;
+   TLS13Exchange(Client,Server,65536);
+   CheckEqualsRawByteString(TLS13StateName(Client.State),TLS13StateName(RNL_TLS13_CLIENT_STATE_FAILED),
+                            Name+': the client has to give up');
+   CheckEqualsRawByteString(TLS13FailureName(Client.Failure),TLS13FailureName(aFailure),
+                            Name+': for this reason');
+   CheckEqualsInt64(Client.SentAlertDescription,aAlert,Name+': with this alert');
+   if aAlert<>0 then begin
+    CheckEqualsInt64(Server.AlertFromClient,aAlert,Name+': and the alert has to have arrived');
+   end;
+  finally
+   FreeAndNil(Client);
+   FreeAndNil(Server);
+  end;
+ end;
+
+begin
+
+ TestBegin('the TLS 1.3 handshake refuses every server which does not');
+ Watchdog:=TRNLTestWatchdog.Create('tls13 broken',120000);
+ RandomGenerator:=TRNLRandomGenerator.Create;
+ try
+
+  TLS13ChainVerification(Verification);
+
+  Expect(RNL_TEST_TLS13_SERVER_TLS12_ONLY,RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_VERSION,70);
+  Expect(RNL_TEST_TLS13_SERVER_WRONG_SESSION_ID_ECHO,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+  Expect(RNL_TEST_TLS13_SERVER_UNOFFERED_CIPHER_SUITE,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+  Expect(RNL_TEST_TLS13_SERVER_UNSOLICITED_SERVER_HELLO_EXTENSION,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,110);
+  Expect(RNL_TEST_TLS13_SERVER_HELLO_RETRY_FOR_OFFERED_GROUP,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+  Expect(RNL_TEST_TLS13_SERVER_HELLO_RETRY_EMPTY,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+  Expect(RNL_TEST_TLS13_SERVER_SECOND_HELLO_RETRY,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_UNSOLICITED_ENCRYPTED_EXTENSION,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,110);
+  Expect(RNL_TEST_TLS13_SERVER_UNOFFERED_PROTOCOL,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+  Expect(RNL_TEST_TLS13_SERVER_BAD_CERTIFICATE_VERIFY,RNL_DTLS12_CLIENT_FAILURE_BAD_KEY_EXCHANGE_SIGNATURE,51);
+  Expect(RNL_TEST_TLS13_SERVER_PKCS1_CERTIFICATE_VERIFY,RNL_DTLS12_CLIENT_FAILURE_BAD_KEY_EXCHANGE_SIGNATURE,47);
+  Expect(RNL_TEST_TLS13_SERVER_UNTRUSTED_CERTIFICATE,RNL_DTLS12_CLIENT_FAILURE_BAD_CERTIFICATE,42);
+  Expect(RNL_TEST_TLS13_SERVER_WRONG_VERIFY_DATA,RNL_DTLS12_CLIENT_FAILURE_BAD_FINISHED,51);
+  Expect(RNL_TEST_TLS13_SERVER_MESSAGES_OUT_OF_ORDER,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_PLAINTEXT_AFTER_SERVER_HELLO,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_HANDSHAKE_SPANS_KEY_CHANGE,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_BAD_RECORD_TAG,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,20);
+  Expect(RNL_TEST_TLS13_SERVER_OVERSIZED_RECORD,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,22);
+  Expect(RNL_TEST_TLS13_SERVER_FATAL_ALERT,RNL_DTLS12_CLIENT_FAILURE_ALERT,0);
+  Expect(RNL_TEST_TLS13_SERVER_CLOSE_NOTIFY_IN_HANDSHAKE,RNL_DTLS12_CLIENT_FAILURE_ALERT,0);
+  Expect(RNL_TEST_TLS13_SERVER_APPLICATION_DATA_BEFORE_FINISHED,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_CHANGE_CIPHER_SPEC_AFTER_HANDSHAKE,RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,10);
+  Expect(RNL_TEST_TLS13_SERVER_INVALID_KEY_UPDATE,RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,47);
+
+ finally
+  FreeAndNil(RandomGenerator);
+  FreeAndNil(Watchdog);
+  TestEnd;
+ end;
+
+end;
+
 // ---------------------------------------------------------------------------------------
 
 // The case pinning exists for, driven all the way through a real handshake: a relay with no
@@ -9686,12 +10829,14 @@ const NAMES:array[TRNLCryptographySelfTestGroup] of TRNLRawByteString=
         'the checksum vectors pass',
         'the curve25519 vectors pass',
         'the nist curve vectors pass',
+        'the rsa vectors pass',
         'the certificate parsing and chain vectors pass',
         'the cipher vectors pass',
         'the hash and mac vectors pass',
         'the key derivation vectors pass',
         'the encoding and credential vectors pass',
-        'the record layer vectors pass'
+        'the record layer vectors pass',
+        'the url and http framing vectors pass'
        );
       // Every group has to carry something. A group which quietly stopped running anything would
       // otherwise look exactly like one which passed: no failure reported, and every check simply
@@ -11921,13 +13066,20 @@ begin
  TestCryptographySelfTestsPass;
  TestHashesStreamInChunksAndHMACHandlesKeyLengths;
  TestHKDFStretchesAndRefusesPastTheVectors;
+ TestAESGCMAgreesWithASecondImplementation;
+ TestRSAAgreesWithASecondImplementation;
  TestP256AgreementIsSymmetricAndRefusesTheEdges;
  TestCertificateChainRejectsEveryBrokenPath;
+ TestRealRSAChainEndsAtTheFirstTrustAnchor;
+ TestSystemTrustStoreAnchorsARealChain;
  TestDTLSRecordLayerRejectsWhatDoesNotAddUp;
  TestDTLSHandshakeCompletesAgainstEveryHonestServer;
  TestDTLSHandshakeRefusesEveryBrokenServer;
  TestDTLS13HandshakeCompletesAgainstEveryHonestServer;
  TestDTLS13HandshakeRefusesEveryBrokenServer;
+ TestTLS13HandshakeCompletesAgainstEveryHonestServer;
+ TestTLS13HandshakeRefusesEveryBrokenServer;
+ TestHTTPClientAgainstALoopbackServer;
  TestDTLSPinnedRelayNeedsNoChainOrClock;
  TestDTLSRawPublicKeyStandsInForACertificate;
 
