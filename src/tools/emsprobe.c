@@ -2,7 +2,7 @@
  *                        RNL EXTENDED MASTER SECRET PROBE                    *
  ******************************************************************************
  *                                                                            *
- * Asks a real relay whether it honours RFC 7627, and if it does, completes a *
+ * Asks a real relay whether it honors RFC 7627, and if it does, completes a  *
  * handshake whose master secret is derived that way.                         *
  *                                                                            *
  * The question matters twice over. It decides whether TRNLDTLS12Client may   *

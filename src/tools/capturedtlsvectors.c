@@ -31,7 +31,7 @@
  * uses zero. Getting it wrong makes the server silently retransmit its       *
  * flight, with no error of any kind.                                         *
  *                                                                            *
- * Whether the relay honours RFC 7627, and what that derivation produces, is  *
+ * Whether the relay honors RFC 7627, and what that derivation produces, is   *
  * the business of emsprobe.c next door.                                      *
  *                                                                            *
  * Build:                                                                     *

@@ -9,7 +9,7 @@ is hermetic and has to stay that way.
 | `turnprobe.dpr` | Drives RNL's STUN and TURN client against a real relay |
 | `dtlsprobe.dpr` | Drives RNL's DTLS client through a handshake with a real relay |
 | `capturedtlsvectors.c` | Captures the DTLS 1.2 vectors which `RNL.pas` carries in its self tests |
-| `emsprobe.c` | Asks a real relay whether it honours RFC 7627, and derives a master secret that way if it does |
+| `emsprobe.c` | Asks a real relay whether it honors RFC 7627, and derives a master secret that way if it does |
 | `makechainvectors.c` | Builds the certificate chains and raw public keys `../tests/RNLTestCertificates.pas` holds as vectors |
 | `makeaesgcmvectors.c` | Builds the AES-GCM vectors `../tests/RNLTestAESGCMVectors.pas` holds |
 | `makersavectors.c` | Builds the RSA keys, signatures and certificates `../tests/RNLTestRSAVectors.pas` holds |

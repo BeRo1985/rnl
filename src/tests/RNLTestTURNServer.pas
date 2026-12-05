@@ -22,7 +22,7 @@
  * the same thread. That is safe here because TRNLVirtualNetwork locks around *
  * Send, Receive and SocketWait, and releases the lock before it waits.       *
  *                                                                            *
- * The behaviours below are the ones worth being able to produce on demand: a *
+ * The behaviors below are the ones worth being able to produce on demand: a  *
  * nonce which goes stale, a server which wants the newer integrity method,   *
  * and one which refuses to allocate at all. Each of them is a path through   *
  * the client that no correct server would ever exercise.                     *
@@ -66,7 +66,7 @@ type // What of the exchange a test wants to look at afterwards
        RNL_TEST_TURN_COUNT_REQUESTED_ADDRESS_FAMILY
       );
 
-     TRNLTestTURNServerBehaviour=
+     TRNLTestTURNServerBehavior=
       (
        // Everything by the book
        RNL_TEST_TURN_SERVER_CORRECT,
@@ -131,7 +131,7 @@ type // What of the exchange a test wants to look at afterwards
 
        fSocket:TRNLSocket;
 
-       fBehaviour:TRNLTestTURNServerBehaviour;
+       fBehavior:TRNLTestTURNServerBehavior;
 
        fRealm:TRNLRawByteString;
 
@@ -229,7 +229,7 @@ type // What of the exchange a test wants to look at afterwards
        constructor Create(const aInstance:TRNLInstance;
                           const aNetwork:TRNLNetwork;
                           const aPort:TRNLUInt16;
-                          const aBehaviour:TRNLTestTURNServerBehaviour;
+                          const aBehavior:TRNLTestTURNServerBehavior;
                           const aBindHost:TRNLHostAddress;
                           const aRelayedHost:TRNLHostAddress;
                           const aUsername:TRNLRawByteString;
@@ -245,7 +245,7 @@ type // What of the exchange a test wants to look at afterwards
 
       published
 
-       property Behaviour:TRNLTestTURNServerBehaviour read fBehaviour;
+       property Behavior:TRNLTestTURNServerBehavior read fBehavior;
 
      end;
 
@@ -260,7 +260,7 @@ const POLL_TIMEOUT_MILLISECONDS=10;
 constructor TRNLTestTURNServer.Create(const aInstance:TRNLInstance;
                                       const aNetwork:TRNLNetwork;
                                       const aPort:TRNLUInt16;
-                                      const aBehaviour:TRNLTestTURNServerBehaviour;
+                                      const aBehavior:TRNLTestTURNServerBehavior;
                                       const aBindHost:TRNLHostAddress;
                                       const aRelayedHost:TRNLHostAddress;
                                       const aUsername:TRNLRawByteString;
@@ -273,7 +273,7 @@ begin
 
  fInstance:=aInstance;
  fNetwork:=aNetwork;
- fBehaviour:=aBehaviour;
+ fBehavior:=aBehavior;
  fRealm:=aRealm;
  // Any value will do as long as the client hands it back unchanged, which is the whole of what a
  // nonce is for here
@@ -752,7 +752,7 @@ begin
  if aWithCredentialHints then begin
   Response.AddStringAttribute(RNL_STUN_ATTRIBUTE_REALM,fRealm);
   Response.AddStringAttribute(RNL_STUN_ATTRIBUTE_NONCE,fNonce);
-  if fBehaviour=RNL_TEST_TURN_SERVER_REQUIRE_SHA256 then begin
+  if fBehavior=RNL_TEST_TURN_SERVER_REQUIRE_SHA256 then begin
    Response.AddUInt16Attribute(RNL_STUN_ATTRIBUTE_PASSWORD_ALGORITHM,RNL_STUN_PASSWORD_ALGORITHM_SHA256);
   end;
  end;
@@ -772,7 +772,7 @@ begin
 
  result:=false;
 
- UseSHA256:=fBehaviour=RNL_TEST_TURN_SERVER_REQUIRE_SHA256;
+ UseSHA256:=fBehavior=RNL_TEST_TURN_SERVER_REQUIRE_SHA256;
 
  if UseSHA256 then begin
   HasIntegrity:=aRequest.HasAttribute(RNL_STUN_ATTRIBUTE_MESSAGE_INTEGRITY_SHA256);
@@ -795,7 +795,7 @@ begin
 
  // A nonce which has gone stale is answered with 438 and a fresh one, exactly once, so that the
  // retry path in the client is reached without leaving it in a loop
- if (fBehaviour=RNL_TEST_TURN_SERVER_STALE_NONCE_ONCE) and not fStaleNonceSpent then begin
+ if (fBehavior=RNL_TEST_TURN_SERVER_STALE_NONCE_ONCE) and not fStaleNonceSpent then begin
   fStaleNonceSpent:=true;
   fNonce:='fedcba9876543210';
   inc(fCountStaleNonces);
@@ -841,7 +841,7 @@ begin
   exit;
  end;
 
- if fBehaviour=RNL_TEST_TURN_SERVER_REFUSE_ALLOCATION then begin
+ if fBehavior=RNL_TEST_TURN_SERVER_REFUSE_ALLOCATION then begin
   SendErrorResponse(aAddress,aRequest,486,'Allocation Quota Reached',false);
   exit;
  end;
@@ -850,7 +850,7 @@ begin
  // required, so sending it where it is not needed would be a bug and not a nicety
  if aRequest.ReadUInt32Attribute(RNL_TURN_ATTRIBUTE_REQUESTED_ADDRESS_FAMILY,RequestedFamily) then begin
   inc(fCountRequestedAddressFamily);
-  if fBehaviour=RNL_TEST_TURN_SERVER_REFUSE_ADDRESS_FAMILY then begin
+  if fBehavior=RNL_TEST_TURN_SERVER_REFUSE_ADDRESS_FAMILY then begin
    SendErrorResponse(aAddress,aRequest,440,'Address Family not Supported',false);
    exit;
   end;
@@ -869,8 +869,8 @@ begin
  Response.AddXORAddressAttribute(RNL_TURN_ATTRIBUTE_XOR_RELAYED_ADDRESS,fAllocations[Index].RelayedAddress);
  Response.AddXORAddressAttribute(RNL_STUN_ATTRIBUTE_XOR_MAPPED_ADDRESS,aAddress);
  Response.AddUInt32Attribute(RNL_TURN_ATTRIBUTE_LIFETIME,fAllocations[Index].Lifetime);
- DeriveExpectedKey(Key,KeySize,fBehaviour=RNL_TEST_TURN_SERVER_REQUIRE_SHA256);
- if fBehaviour=RNL_TEST_TURN_SERVER_REQUIRE_SHA256 then begin
+ DeriveExpectedKey(Key,KeySize,fBehavior=RNL_TEST_TURN_SERVER_REQUIRE_SHA256);
+ if fBehavior=RNL_TEST_TURN_SERVER_REQUIRE_SHA256 then begin
   Response.AddMessageIntegritySHA256(Key[0],KeySize);
  end else begin
   Response.AddMessageIntegrity(Key[0],KeySize);

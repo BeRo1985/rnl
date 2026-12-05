@@ -79,7 +79,7 @@ type TRNLNetworkFaultInjector=class(TRNLNetwork)
 
        // Datagrams above this size are rejected with a soft send failure, which is what a
        // real socket does with EMSGSIZE once the datagram exceeds the path MTU. Zero means
-       // no limit at all, which is the TRNLVirtualNetwork behaviour.
+       // no limit at all, which is the TRNLVirtualNetwork behavior.
        fMaximumDatagramSize:TRNLSizeUInt;
 
        // Deterministic, as opposed to probabilistic, outgoing packet loss, so that a test

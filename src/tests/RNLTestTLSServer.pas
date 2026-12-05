@@ -11,7 +11,7 @@
  * in one read works against no real network.                                 *
  *                                                                            *
  * As with the DTLS stubs next door, the interesting part is the wrong        *
- * servers. Every behaviour below which is not marked honest is broken in     *
+ * servers. Every behavior below which is not marked honest is broken in      *
  * exactly one way, and exists because there is a check in the client which   *
  * it and nothing else in the suite makes fail.                               *
  *                                                                            *
@@ -35,7 +35,7 @@ uses SysUtils,
      RNLTestCertificates,
      RNLTestDTLSServer;
 
-type TRNLTestTLS13ServerBehaviour=
+type TRNLTestTLS13ServerBehavior=
       (
        // Honest: x25519, TLS_AES_128_GCM_SHA256, a dummy change_cipher_spec after the ServerHello the
        // way every real server sends one, and the encrypted flight in one record
@@ -111,7 +111,7 @@ type TRNLTestTLS13ServerBehaviour=
 
      TRNLTestTLS13Server=class
       private
-       fBehaviour:TRNLTestTLS13ServerBehaviour;
+       fBehavior:TRNLTestTLS13ServerBehavior;
        fRandomGenerator:TRNLRandomGenerator;
        fCipherSuite:TRNLUInt16;
        fGroup:TRNLUInt16;
@@ -157,7 +157,7 @@ type TRNLTestTLS13ServerBehaviour=
        procedure AfterHandshake;
        procedure ProcessRecords;
       public
-       constructor Create(const aBehaviour:TRNLTestTLS13ServerBehaviour;
+       constructor Create(const aBehavior:TRNLTestTLS13ServerBehavior;
                           const aRandomGenerator:TRNLRandomGenerator); reintroduce;
        destructor Destroy; override;
        procedure ProcessIncoming(const aData;const aDataSize:TRNLSizeInt);
@@ -186,14 +186,14 @@ const RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED=TRNLRawByteString('http/1.1');
 
 implementation
 
-constructor TRNLTestTLS13Server.Create(const aBehaviour:TRNLTestTLS13ServerBehaviour;
+constructor TRNLTestTLS13Server.Create(const aBehavior:TRNLTestTLS13ServerBehavior;
                                        const aRandomGenerator:TRNLRandomGenerator);
 begin
  inherited Create;
- fBehaviour:=aBehaviour;
+ fBehavior:=aBehavior;
  fRandomGenerator:=aRandomGenerator;
  fAlertFromClient:=-1;
- case fBehaviour of
+ case fBehavior of
   RNL_TEST_TLS13_SERVER_CHACHA20:begin
    fCipherSuite:=TRNLTLS13CipherSuite.CHACHA20_POLY1305_SHA256;
   end;
@@ -204,7 +204,7 @@ begin
    fCipherSuite:=TRNLTLS13CipherSuite.AES_128_GCM_SHA256;
   end;
  end;
- if fBehaviour=RNL_TEST_TLS13_SERVER_SECP256R1 then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_SECP256R1 then begin
   fGroup:=TRNLDTLS13ClientHello.GROUP_SECP256R1;
  end else begin
   fGroup:=TRNLDTLS13ClientHello.GROUP_X25519;
@@ -242,7 +242,7 @@ begin
  Offset:=0;
  repeat
   ChunkSize:=aDataSize-Offset;
-  if (fBehaviour=RNL_TEST_TLS13_SERVER_ONE_BYTE_RECORDS) and (ChunkSize>1) then begin
+  if (fBehavior=RNL_TEST_TLS13_SERVER_ONE_BYTE_RECORDS) and (ChunkSize>1) then begin
    ChunkSize:=1;
   end;
   Header[0]:=aContentType;
@@ -266,14 +266,14 @@ begin
   ChunkSize:=aDataSize-Offset;
   // Only handshake content may be cut this fine: RFC 8446 section 5.1 forbids an alert to be split
   // across records, and a stub which did that would be testing the client against a broken server
-  if (fBehaviour=RNL_TEST_TLS13_SERVER_ONE_BYTE_RECORDS) and (ChunkSize>1) and
+  if (fBehavior=RNL_TEST_TLS13_SERVER_ONE_BYTE_RECORDS) and (ChunkSize>1) and
      (aContentType=TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE) then begin
    ChunkSize:=1;
   end;
   if ChunkSize>TRNLTLS13Record.MaximumPlainTextSize then begin
    ChunkSize:=TRNLTLS13Record.MaximumPlainTextSize;
   end;
-  if fBehaviour=RNL_TEST_TLS13_SERVER_PADDED_RECORDS then begin
+  if fBehavior=RNL_TEST_TLS13_SERVER_PADDED_RECORDS then begin
    // Protect writes no padding, so the padded inner plaintext is laid out here and sealed by hand:
    // content, type, then zeros
    Padding:=37;
@@ -295,7 +295,7 @@ begin
   end else begin
    if TRNLTLS13Record.Protect(Buffer,Size,SizeOf(Buffer),fWriteAEAD,aContentType,
                               PRNLUInt8Array(@aData)^[Offset],ChunkSize) then begin
-    if fBehaviour=RNL_TEST_TLS13_SERVER_BAD_RECORD_TAG then begin
+    if fBehavior=RNL_TEST_TLS13_SERVER_BAD_RECORD_TAG then begin
      Buffer[Size-1]:=Buffer[Size-1] xor 1;
     end;
     Append(fOutgoing,fOutgoingSize,Buffer,Size);
@@ -399,19 +399,19 @@ begin
  Writer.WriteUInt16(TRNLTLS13ClientHello.VERSION_TLS12);
  Writer.WriteBytes(fServerRandom,32);
  Inner:=Writer.BeginVector8;
- if fBehaviour=RNL_TEST_TLS13_SERVER_WRONG_SESSION_ID_ECHO then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_WRONG_SESSION_ID_ECHO then begin
   fSessionID[0]:=fSessionID[0] xor 1;
  end;
  Writer.WriteBytes(fSessionID,fSessionIDSize);
  Writer.EndVector8(Inner);
- if fBehaviour=RNL_TEST_TLS13_SERVER_UNOFFERED_CIPHER_SUITE then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_UNOFFERED_CIPHER_SUITE then begin
   Writer.WriteUInt16($1304);
  end else begin
   Writer.WriteUInt16(fCipherSuite);
  end;
  Writer.WriteUInt8(0);
  Extensions:=Writer.BeginVector16;
- if fBehaviour<>RNL_TEST_TLS13_SERVER_TLS12_ONLY then begin
+ if fBehavior<>RNL_TEST_TLS13_SERVER_TLS12_ONLY then begin
   Writer.WriteUInt16(TRNLTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS);
   Inner:=Writer.BeginVector16;
   Writer.WriteUInt16(TRNLTLS13ClientHello.VERSION_TLS13);
@@ -428,7 +428,7 @@ begin
  end;
  Writer.EndVector16(List);
  Writer.EndVector16(Inner);
- if fBehaviour=RNL_TEST_TLS13_SERVER_UNSOLICITED_SERVER_HELLO_EXTENSION then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_UNSOLICITED_SERVER_HELLO_EXTENSION then begin
   // heartbeat, RFC 6520, which no TLS 1.3 ClientHello asks for
   Writer.WriteUInt16(15);
   Inner:=Writer.BeginVector16;
@@ -463,12 +463,12 @@ begin
  // EncryptedExtensions
  Writer.Initialize(Body,SizeOf(Body));
  Extensions:=Writer.BeginVector16;
- if fClientOfferedProtocol or (fBehaviour=RNL_TEST_TLS13_SERVER_UNOFFERED_PROTOCOL) then begin
+ if fClientOfferedProtocol or (fBehavior=RNL_TEST_TLS13_SERVER_UNOFFERED_PROTOCOL) then begin
   Writer.WriteUInt16(TRNLTLS13ClientHello.EXTENSION_APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
   Inner:=Writer.BeginVector16;
   List:=Writer.BeginVector16;
   Size:=Writer.BeginVector8;
-  if fBehaviour=RNL_TEST_TLS13_SERVER_UNOFFERED_PROTOCOL then begin
+  if fBehavior=RNL_TEST_TLS13_SERVER_UNOFFERED_PROTOCOL then begin
    Writer.WriteBytes(TRNLRawByteString('h2')[1],2);
   end else begin
    Writer.WriteBytes(RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED[1],length(RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED));
@@ -477,7 +477,7 @@ begin
   Writer.EndVector16(List);
   Writer.EndVector16(Inner);
  end;
- if fBehaviour=RNL_TEST_TLS13_SERVER_UNSOLICITED_ENCRYPTED_EXTENSION then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_UNSOLICITED_ENCRYPTED_EXTENSION then begin
   // max_fragment_length, RFC 6066 section 4
   Writer.WriteUInt16(1);
   Inner:=Writer.BeginVector16;
@@ -488,7 +488,7 @@ begin
  ExtensionsMessage:=BuildMessage(TRNLDTLS13Client.TYPE_ENCRYPTED_EXTENSIONS,Body,Writer.Size);
 
  // Certificate: the leaf and the intermediate of RNLTestCertificates
- if fBehaviour=RNL_TEST_TLS13_SERVER_UNTRUSTED_CERTIFICATE then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_UNTRUSTED_CERTIFICATE then begin
   Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafSignedByAStranger[0]));
   LeafSize:=SizeOf(TRNLTestCertificates.LeafSignedByAStranger);
  end else begin
@@ -506,14 +506,14 @@ begin
  Writer.WriteUInt16(0);
  CertificateMessage:=BuildMessage(TRNLDTLS13Client.TYPE_CERTIFICATE,Body,Writer.Size);
 
- // Out goes the ServerHello, in the clear, and with it whatever this behaviour puts beside it
- if fBehaviour=RNL_TEST_TLS13_SERVER_HANDSHAKE_SPANS_KEY_CHANGE then begin
+ // Out goes the ServerHello, in the clear, and with it whatever this behavior puts beside it
+ if fBehavior=RNL_TEST_TLS13_SERVER_HANDSHAKE_SPANS_KEY_CHANGE then begin
   SetLength(ServerHelloMessage,length(ServerHelloMessage)+2);
   ServerHelloMessage[length(ServerHelloMessage)-2]:=TRNLDTLS13Client.TYPE_ENCRYPTED_EXTENSIONS;
   ServerHelloMessage[length(ServerHelloMessage)-1]:=0;
  end;
  EmitPlain(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,ServerHelloMessage[0],length(ServerHelloMessage));
- if fBehaviour in [RNL_TEST_TLS13_SERVER_TLS12_ONLY,
+ if fBehavior in [RNL_TEST_TLS13_SERVER_TLS12_ONLY,
                    RNL_TEST_TLS13_SERVER_WRONG_SESSION_ID_ECHO,
                    RNL_TEST_TLS13_SERVER_UNOFFERED_CIPHER_SUITE,
                    RNL_TEST_TLS13_SERVER_UNSOLICITED_SERVER_HELLO_EXTENSION,
@@ -524,19 +524,19 @@ begin
  // The middlebox change_cipher_spec of RFC 8446 appendix D.4
  EmitPlain(TRNLTLS13Record.CONTENT_TYPE_CHANGE_CIPHER_SPEC,ChangeCipherSpec,1);
 
- if fBehaviour=RNL_TEST_TLS13_SERVER_PLAINTEXT_AFTER_SERVER_HELLO then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_PLAINTEXT_AFTER_SERVER_HELLO then begin
   EmitPlain(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,ExtensionsMessage[0],length(ExtensionsMessage));
   result:=true;
   exit;
  end;
- if fBehaviour=RNL_TEST_TLS13_SERVER_CLOSE_NOTIFY_IN_HANDSHAKE then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_CLOSE_NOTIFY_IN_HANDSHAKE then begin
   Alert[0]:=1;
   Alert[1]:=0;
   EmitProtected(TRNLTLS13Record.CONTENT_TYPE_ALERT,Alert,2);
   result:=true;
   exit;
  end;
- if fBehaviour=RNL_TEST_TLS13_SERVER_OVERSIZED_RECORD then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_OVERSIZED_RECORD then begin
   Body[0]:=TRNLTLS13Record.CONTENT_TYPE_APPLICATION_DATA;
   Body[1]:=3;
   Body[2]:=3;
@@ -547,7 +547,7 @@ begin
   exit;
  end;
 
- if fBehaviour=RNL_TEST_TLS13_SERVER_MESSAGES_OUT_OF_ORDER then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_MESSAGES_OUT_OF_ORDER then begin
   fTranscript.Add(CertificateMessage[0],length(CertificateMessage));
   EmitProtected(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,CertificateMessage[0],length(CertificateMessage));
   fTranscript.Add(ExtensionsMessage[0],length(ExtensionsMessage));
@@ -559,7 +559,7 @@ begin
  fTranscript.Add(ExtensionsMessage[0],length(ExtensionsMessage));
  EmitProtected(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,ExtensionsMessage[0],length(ExtensionsMessage));
 
- if fBehaviour=RNL_TEST_TLS13_SERVER_REQUESTS_CLIENT_CERTIFICATE then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_REQUESTS_CLIENT_CERTIFICATE then begin
   // An empty context and signature_algorithms, which RFC 8446 section 4.3.2 makes mandatory
   Writer.Initialize(Body,SizeOf(Body));
   Writer.WriteUInt8(0);
@@ -579,7 +579,7 @@ begin
 
  // CertificateVerify over everything up to and including the Certificate
  fTranscript.Snapshot(Hash);
- if fBehaviour=RNL_TEST_TLS13_SERVER_BAD_CERTIFICATE_VERIFY then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_BAD_CERTIFICATE_VERIFY then begin
   Hash[0]:=Hash[0] xor 1;
  end;
  if not TRNLDTLS13CertificateVerify.BuildSignedContent(SignedContent,SignedSize,SizeOf(SignedContent),
@@ -595,7 +595,7 @@ begin
   exit;
  end;
  Writer.Initialize(Body,SizeOf(Body));
- if fBehaviour=RNL_TEST_TLS13_SERVER_PKCS1_CERTIFICATE_VERIFY then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_PKCS1_CERTIFICATE_VERIFY then begin
   Writer.WriteUInt16(TRNLTLS13ClientHello.SIGNATURE_RSA_PKCS1_SHA256);
  end else begin
   Writer.WriteUInt16(TRNLDTLS13ClientHello.SIGNATURE_ECDSA_SECP256R1_SHA256);
@@ -605,7 +605,7 @@ begin
  Writer.EndVector16(Inner);
  EmitHandshake(TRNLDTLS13Client.TYPE_CERTIFICATE_VERIFY,Body,Writer.Size,true);
 
- if fBehaviour=RNL_TEST_TLS13_SERVER_APPLICATION_DATA_BEFORE_FINISHED then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_APPLICATION_DATA_BEFORE_FINISHED then begin
   EmitProtected(TRNLTLS13Record.CONTENT_TYPE_APPLICATION_DATA,Body,4);
   result:=true;
   exit;
@@ -619,7 +619,7 @@ begin
                                                 Hash,TRNLSizeUInt(fHashSize)) then begin
   exit;
  end;
- if fBehaviour=RNL_TEST_TLS13_SERVER_WRONG_VERIFY_DATA then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_WRONG_VERIFY_DATA then begin
   VerifyData[0]:=VerifyData[0] xor 1;
  end;
  EmitHandshake(TRNLDTLS13Client.TYPE_FINISHED,VerifyData,fHashSize,true);
@@ -722,7 +722,7 @@ begin
 
  Descriptor:=TRNLTLS13CipherSuite.Descriptor(fCipherSuite);
 
- if fBehaviour=RNL_TEST_TLS13_SERVER_FATAL_ALERT then begin
+ if fBehavior=RNL_TEST_TLS13_SERVER_FATAL_ALERT then begin
   Alert[0]:=2;
   Alert[1]:=40;
   EmitPlain(TRNLTLS13Record.CONTENT_TYPE_ALERT,Alert,2);
@@ -730,22 +730,22 @@ begin
  end;
 
  // The retries: once, or twice for the one which asks again
- if (fBehaviour in [RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE,
+ if (fBehavior in [RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE,
                     RNL_TEST_TLS13_SERVER_HELLO_RETRY_FOR_OFFERED_GROUP,
                     RNL_TEST_TLS13_SERVER_HELLO_RETRY_EMPTY,
                     RNL_TEST_TLS13_SERVER_SECOND_HELLO_RETRY]) and
-    ((fCountClientHellos=1) or ((fCountClientHellos=2) and (fBehaviour=RNL_TEST_TLS13_SERVER_SECOND_HELLO_RETRY))) then begin
+    ((fCountClientHellos=1) or ((fCountClientHellos=2) and (fBehavior=RNL_TEST_TLS13_SERVER_SECOND_HELLO_RETRY))) then begin
   if fCountClientHellos=1 then begin
    fTranscript.Initialize(Descriptor);
    fTranscript.Restart(aMessage,aMessageSize);
   end else begin
    fTranscript.Add(aMessage,aMessageSize);
   end;
-  if fBehaviour=RNL_TEST_TLS13_SERVER_HELLO_RETRY_FOR_OFFERED_GROUP then begin
+  if fBehavior=RNL_TEST_TLS13_SERVER_HELLO_RETRY_FOR_OFFERED_GROUP then begin
    // Asks for x25519, which went out already, by setting the group the retry names
    fGroup:=TRNLDTLS13ClientHello.GROUP_X25519;
    SendHelloRetryRequest(true,true);
-  end else if fBehaviour=RNL_TEST_TLS13_SERVER_HELLO_RETRY_EMPTY then begin
+  end else if fBehavior=RNL_TEST_TLS13_SERVER_HELLO_RETRY_EMPTY then begin
    SendHelloRetryRequest(false,false);
   end else begin
    SendHelloRetryRequest(false,true);
@@ -755,7 +755,7 @@ begin
 
  if fCountClientHellos=1 then begin
   fTranscript.Initialize(Descriptor);
- end else if (fBehaviour=RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE) and not fClientHelloHadCookie then begin
+ end else if (fBehavior=RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE) and not fClientHelloHadCookie then begin
   // The second ClientHello has to bring the cookie back
   fSawFailure:=true;
   exit;
@@ -776,7 +776,7 @@ var Ticket:array[0..15] of TRNLUInt8;
     Next:array[0..63] of TRNLUInt8;
     Nothing:TRNLUInt8;
 begin
- case fBehaviour of
+ case fBehavior of
   RNL_TEST_TLS13_SERVER_TICKET_AND_KEY_UPDATE:begin
    // A ticket of the right shape: lifetime, age_add, nonce<1>, ticket<2>, extensions<2>
    FillChar(Ticket,SizeOf(Ticket),#0);
@@ -811,7 +811,7 @@ begin
    EmitProtected(TRNLTLS13Record.CONTENT_TYPE_HANDSHAKE,Message_[0],length(Message_));
   end;
   else begin
-   // Nothing after the handshake for every other behaviour
+   // Nothing after the handshake for every other behavior
   end;
  end;
 end;

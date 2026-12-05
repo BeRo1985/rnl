@@ -16,7 +16,7 @@
  * The interesting part is not the correct answer but the wrong ones. A parser *
  * for datagrams from a stranger is exactly where length fields must not be    *
  * believed, and the only way to show that they are not is to send lengths     *
- * which lie. Every variant of TRNLTestSTUNServerBehaviour below is one such   *
+ * which lie. Every variant of TRNLTestSTUNServerBehavior below is one such    *
  * lie, plus the two shapes a well behaved but old or chatty server produces.  *
  *                                                                             *
  *******************************************************************************)
@@ -33,7 +33,7 @@ uses SysUtils,
      SyncObjs,
      RNL;
 
-type TRNLTestSTUNServerBehaviour=
+type TRNLTestSTUNServerBehavior=
       (
        // A correct binding success response with XOR-MAPPED-ADDRESS and FINGERPRINT, reporting
        // the address the server was configured with
@@ -68,7 +68,7 @@ type TRNLTestSTUNServerBehaviour=
 
        fSocket:TRNLSocket;
 
-       fBehaviour:TRNLTestSTUNServerBehaviour;
+       fBehavior:TRNLTestSTUNServerBehavior;
 
        // What the server claims to see the client at. A fixed value rather than the real source
        // address, so that a test can assert on it exactly and independently of how the network
@@ -99,13 +99,13 @@ type TRNLTestSTUNServerBehaviour=
        constructor Create(const aInstance:TRNLInstance;
                           const aNetwork:TRNLNetwork;
                           const aPort:TRNLUInt16;
-                          const aBehaviour:TRNLTestSTUNServerBehaviour;
+                          const aBehavior:TRNLTestSTUNServerBehavior;
                           const aReportedAddress:TRNLAddress;
                           const aBindHost:TRNLHostAddress); reintroduce; overload;
        constructor Create(const aInstance:TRNLInstance;
                           const aNetwork:TRNLNetwork;
                           const aPort:TRNLUInt16;
-                          const aBehaviour:TRNLTestSTUNServerBehaviour;
+                          const aBehavior:TRNLTestSTUNServerBehavior;
                           const aReportedAddress:TRNLAddress); overload;
        destructor Destroy; override;
 
@@ -115,7 +115,7 @@ type TRNLTestSTUNServerBehaviour=
      end;
 
      // A server which can answer from somewhere other than where it was asked, which is what RFC 5780
-     // needs and what makes the filtering behaviour of a nat determinable at all.
+     // needs and what makes the filtering behavior of a nat determinable at all.
      //
      // Four sockets, exactly as the RFC describes: two addresses times two ports. A CHANGE-REQUEST
      // decides which of them the answer leaves from, OTHER-ADDRESS tells the client that there is a
@@ -124,10 +124,10 @@ type TRNLTestSTUNServerBehaviour=
      // Built on TRNLSTUNMessage rather than by hand, unlike the server above: that one exists to
      // produce malformed answers and therefore has to lay out its own bytes, while this one only ever
      // sends correct ones and the message layer is pinned against the RFC 5769 vector.
-     TRNLTestSTUNBehaviourServer=class(TThread)
+     TRNLTestSTUNBehaviorServer=class(TThread)
       private
 
-       type TRNLTestSTUNBehaviourSocket=record
+       type TRNLTestSTUNBehaviorSocket=record
              Socket:TRNLSocket;
              Address:TRNLAddress;
             end;
@@ -140,9 +140,9 @@ type TRNLTestSTUNServerBehaviour=
 
        // Index 0 is primary address and primary port, 1 is primary address and alternate port,
        // 2 is alternate address and primary port, 3 is both alternate
-       fSockets:array[0..3] of TRNLTestSTUNBehaviourSocket;
+       fSockets:array[0..3] of TRNLTestSTUNBehaviorSocket;
 
-       // Off, no CHANGE-REQUEST is honoured and no OTHER-ADDRESS offered, which is what a server
+       // Off, no CHANGE-REQUEST is honored and no OTHER-ADDRESS offered, which is what a server
        // without the extension looks like
        fSupportsChangeRequest:boolean;
 
@@ -183,22 +183,22 @@ implementation
 
 const POLL_TIMEOUT_MILLISECONDS=10;
 
-      // Room for the largest response any behaviour below produces
+      // Room for the largest response any behavior below produces
       MAXIMUM_RESPONSE_SIZE=64;
 
 constructor TRNLTestSTUNServer.Create(const aInstance:TRNLInstance;
                                       const aNetwork:TRNLNetwork;
                                       const aPort:TRNLUInt16;
-                                      const aBehaviour:TRNLTestSTUNServerBehaviour;
+                                      const aBehavior:TRNLTestSTUNServerBehavior;
                                       const aReportedAddress:TRNLAddress);
 begin
- Create(aInstance,aNetwork,aPort,aBehaviour,aReportedAddress,RNL_HOST_ANY);
+ Create(aInstance,aNetwork,aPort,aBehavior,aReportedAddress,RNL_HOST_ANY);
 end;
 
 constructor TRNLTestSTUNServer.Create(const aInstance:TRNLInstance;
                                       const aNetwork:TRNLNetwork;
                                       const aPort:TRNLUInt16;
-                                      const aBehaviour:TRNLTestSTUNServerBehaviour;
+                                      const aBehavior:TRNLTestSTUNServerBehavior;
                                       const aReportedAddress:TRNLAddress;
                                       const aBindHost:TRNLHostAddress);
 var Address:TRNLAddress;
@@ -206,7 +206,7 @@ begin
 
  fInstance:=aInstance;
  fNetwork:=aNetwork;
- fBehaviour:=aBehaviour;
+ fBehavior:=aBehavior;
  fReportedAddress:=aReportedAddress;
  fCountRequests:=0;
  fCountAnswers:=0;
@@ -297,7 +297,7 @@ var Data:PRNLUInt8Array;
     ReportedAddress:TRNLAddress;
 begin
 
- if fBehaviour=RNL_TEST_STUN_SERVER_REPORTING_SENDER then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_REPORTING_SENDER then begin
   ReportedAddress:=aSenderAddress;
  end else begin
   ReportedAddress:=fReportedAddress;
@@ -310,7 +310,7 @@ begin
  TRNLMemoryAccess.StoreBigEndianUInt32(Data^[4],TRNLSTUNClient.MagicCookie);
  Move(aTransactionID,Data^[8],TRNLSTUNClient.TransactionIDSize);
 
- if fBehaviour=RNL_TEST_STUN_SERVER_WRONG_TRANSACTION_ID then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_WRONG_TRANSACTION_ID then begin
   Data^[8]:=Data^[8] xor $ff;
  end;
 
@@ -321,7 +321,7 @@ begin
 
  Position:=TRNLSTUNClient.HeaderSize;
 
- if fBehaviour=RNL_TEST_STUN_SERVER_UNKNOWN_ATTRIBUTE_FIRST then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_UNKNOWN_ATTRIBUTE_FIRST then begin
   // 0x0009 is comprehension required and means nothing in a binding response, so a client has to
   // walk over it rather than give up
   TRNLMemoryAccess.StoreBigEndianUInt16(Data^[Position+0],TRNLUInt16($0009));
@@ -330,14 +330,14 @@ begin
   inc(Position,TRNLSTUNClient.AttributeHeaderSize+4);
  end;
 
- if fBehaviour=RNL_TEST_STUN_SERVER_PLAIN_MAPPED_ADDRESS_ONLY then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_PLAIN_MAPPED_ADDRESS_ONLY then begin
   AddressAttributeType:=TRNLSTUNClient.AttributeMappedAddress;
  end else begin
   AddressAttributeType:=TRNLSTUNClient.AttributeXORMappedAddress;
  end;
 
  AttributeSizeField:=8;
- if fBehaviour=RNL_TEST_STUN_SERVER_ATTRIBUTE_LENGTH_BEYOND_DATAGRAM then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_ATTRIBUTE_LENGTH_BEYOND_DATAGRAM then begin
   AttributeSizeField:=$fffc;
  end;
 
@@ -358,14 +358,14 @@ begin
   end;
  end;
 
- if fBehaviour=RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE then begin
   // Still announces eight bytes of value, but stops after four of them
   inc(Position,TRNLSTUNClient.AttributeHeaderSize+4);
  end else begin
   inc(Position,TRNLSTUNClient.AttributeHeaderSize+8);
  end;
 
- WithFingerprint:=not (fBehaviour in [RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE,
+ WithFingerprint:=not (fBehavior in [RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE,
                                       RNL_TEST_STUN_SERVER_ATTRIBUTE_LENGTH_BEYOND_DATAGRAM,
                                       RNL_TEST_STUN_SERVER_UNALIGNED_MESSAGE_LENGTH]);
 
@@ -375,7 +375,7 @@ begin
   MessageLengthField:=Position-TRNLSTUNClient.HeaderSize;
  end;
 
- if fBehaviour=RNL_TEST_STUN_SERVER_UNALIGNED_MESSAGE_LENGTH then begin
+ if fBehavior=RNL_TEST_STUN_SERVER_UNALIGNED_MESSAGE_LENGTH then begin
   // One byte of padding too many, announced as such, so the length stops being a multiple of four
   Data^[Position]:=0;
   inc(Position);
@@ -388,7 +388,7 @@ begin
   TRNLMemoryAccess.StoreBigEndianUInt16(Data^[Position+0],TRNLSTUNClient.AttributeFingerprint);
   TRNLMemoryAccess.StoreBigEndianUInt16(Data^[Position+2],4);
   Fingerprint:=ChecksumCRC32(Data^[0],Position) xor TRNLSTUNClient.FingerprintXORValue;
-  if fBehaviour=RNL_TEST_STUN_SERVER_WRONG_FINGERPRINT then begin
+  if fBehavior=RNL_TEST_STUN_SERVER_WRONG_FINGERPRINT then begin
    Fingerprint:=Fingerprint xor $ffffffff;
   end;
   TRNLMemoryAccess.StoreBigEndianUInt32(Data^[Position+4],Fingerprint);
@@ -442,7 +442,7 @@ begin
    fLock.Release;
   end;
 
-  if fBehaviour=RNL_TEST_STUN_SERVER_SILENT then begin
+  if fBehavior=RNL_TEST_STUN_SERVER_SILENT then begin
    continue;
   end;
 
@@ -462,7 +462,7 @@ begin
 end;
 
 
-constructor TRNLTestSTUNBehaviourServer.Create(const aInstance:TRNLInstance;
+constructor TRNLTestSTUNBehaviorServer.Create(const aInstance:TRNLInstance;
                                                const aNetwork:TRNLNetwork;
                                                const aPrimaryHost,aAlternateHost:TRNLHostAddress;
                                                const aPrimaryPort,aAlternatePort:TRNLUInt16;
@@ -485,7 +485,7 @@ begin
  end;
 
  // Two addresses times two ports, which is what RFC 5780 wants of a server that is to be usable for
- // behaviour discovery
+ // behavior discovery
  for Index:=0 to 3 do begin
   FillChar(Address,SizeOf(TRNLAddress),#0);
   if (Index and 2)<>0 then begin
@@ -505,7 +505,7 @@ begin
 
 end;
 
-destructor TRNLTestSTUNBehaviourServer.Destroy;
+destructor TRNLTestSTUNBehaviorServer.Destroy;
 var Index:TRNLSizeInt;
 begin
  Terminate;
@@ -520,7 +520,7 @@ begin
  inherited Destroy;
 end;
 
-function TRNLTestSTUNBehaviourServer.BindSocket(const aIndex:TRNLSizeInt;const aAddress:TRNLAddress):boolean;
+function TRNLTestSTUNBehaviorServer.BindSocket(const aIndex:TRNLSizeInt;const aAddress:TRNLAddress):boolean;
 var Address:TRNLAddress;
 begin
  result:=false;
@@ -539,7 +539,7 @@ begin
  end;
 end;
 
-function TRNLTestSTUNBehaviourServer.GetCountRequests:TRNLSizeInt;
+function TRNLTestSTUNBehaviorServer.GetCountRequests:TRNLSizeInt;
 begin
  fLock.Acquire;
  try
@@ -549,7 +549,7 @@ begin
  end;
 end;
 
-function TRNLTestSTUNBehaviourServer.GetCountChangeRequests:TRNLSizeInt;
+function TRNLTestSTUNBehaviorServer.GetCountChangeRequests:TRNLSizeInt;
 begin
  fLock.Acquire;
  try
@@ -559,7 +559,7 @@ begin
  end;
 end;
 
-function TRNLTestSTUNBehaviourServer.GetCountAnswersFromElsewhere:TRNLSizeInt;
+function TRNLTestSTUNBehaviorServer.GetCountAnswersFromElsewhere:TRNLSizeInt;
 begin
  fLock.Acquire;
  try
@@ -569,7 +569,7 @@ begin
  end;
 end;
 
-procedure TRNLTestSTUNBehaviourServer.Execute;
+procedure TRNLTestSTUNBehaviorServer.Execute;
 var Sockets:array of TRNLSocket;
     WaitConditions:TRNLSocketWaitConditions;
     Buffer:array[0..TRNLSTUNMessage.MaximumSize-1] of TRNLUInt8;

@@ -130,8 +130,8 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
        - STUN client (RFC 8489). FINGERPRINT is included and checked, which is what makes it possible
          for STUN and RNL to share one socket. Usable during startup, and also while a host is being
          serviced, in which case the host answers its own binding requests out of its receive path
-       - NAT behaviour discovery, split the way RFC 4787 splits it. The mapping behaviour comes from
-         two servers on different hosts, the filtering behaviour from RFC 5780 CHANGE-REQUEST where a
+       - NAT behavior discovery, split the way RFC 4787 splits it. The mapping behavior comes from
+         two servers on different hosts, the filtering behavior from RFC 5780 CHANGE-REQUEST where a
          server offers it and stays unknown where none does. From the two of them plus the counter
          side's, the viability of a direct connection can be predicted before it is attempted rather
          than after a ten second timeout
@@ -198,7 +198,7 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          A path ends at the first certificate the trust store vouches for, so a server which sends a
          cross-signed root along with its chain is not judged by the extra certificate
        - Tested against a stub server with nine honest and twenty three deliberately broken
-         behaviours, against OpenSSL, and against the servers of the public web
+         behaviors, against OpenSSL, and against the servers of the public web
    - AES-GCM (NIST SP 800-38D)
        - Constant time in plain Pascal: bitsliced AES with the Boyar-Peralta S-box and a GHASH
          without tables, so that no memory access depends on the key or the data

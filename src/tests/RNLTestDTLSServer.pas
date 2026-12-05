@@ -15,7 +15,7 @@
  * possible at all. Against a real socket none of those can be arranged.       *
  *                                                                             *
  * The interesting part is not the correct handshake but the wrong ones. Every *
- * variant of TRNLTestDTLSServerBehaviour below is a server which is broken or *
+ * variant of TRNLTestDTLSServerBehavior below is a server which is broken or  *
  * hostile in exactly one way, and each of them exists because there is a      *
  * check in the client which it, and nothing else in the suite, makes fail.    *
  *                                                                             *
@@ -75,7 +75,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
                                       const aR,aS_):boolean; static;
      end;
 
-     TRNLTestDTLSServerBehaviour=
+     TRNLTestDTLSServerBehavior=
       (
        // A correct handshake, and the one every other case is measured against
        RNL_TEST_DTLS_SERVER_CORRECT,
@@ -157,7 +157,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
             end;
       private
 
-       fBehaviour:TRNLTestDTLSServerBehaviour;
+       fBehavior:TRNLTestDTLSServerBehavior;
        fEchoExtendedMasterSecret:boolean;
 
        fRandomGenerator:TRNLRandomGenerator;
@@ -248,7 +248,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
 
       public
 
-       constructor Create(const aBehaviour:TRNLTestDTLSServerBehaviour;
+       constructor Create(const aBehavior:TRNLTestDTLSServerBehavior;
                           const aEchoExtendedMasterSecret:boolean=false); reintroduce;
        destructor Destroy; override;
 
@@ -272,7 +272,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
 
      end;
 
-     TRNLTestDTLS13ServerBehaviour=
+     TRNLTestDTLS13ServerBehavior=
       (
        // A correct handshake over x25519, and the one every other case is measured against
        RNL_TEST_DTLS13_SERVER_CORRECT,
@@ -347,7 +347,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
             end;
       private
 
-       fBehaviour:TRNLTestDTLS13ServerBehaviour;
+       fBehavior:TRNLTestDTLS13ServerBehavior;
        fRandomGenerator:TRNLRandomGenerator;
 
        fServerRandom:array[0..TRNLDTLS13ClientHello.RandomSize-1] of TRNLUInt8;
@@ -424,7 +424,7 @@ type // ECDSA over P-256 the other way round from RNL, which only ever verifies.
 
       public
 
-       constructor Create(const aBehaviour:TRNLTestDTLS13ServerBehaviour); reintroduce;
+       constructor Create(const aBehavior:TRNLTestDTLS13ServerBehavior); reintroduce;
        destructor Destroy; override;
 
        procedure ProcessDatagram(const aData;const aDataSize:TRNLSizeInt);
@@ -652,14 +652,14 @@ begin
 
 end;
 
-constructor TRNLTestDTLSServer.Create(const aBehaviour:TRNLTestDTLSServerBehaviour;
+constructor TRNLTestDTLSServer.Create(const aBehavior:TRNLTestDTLSServerBehavior;
                                       const aEchoExtendedMasterSecret:boolean);
 var Index:TRNLSizeInt;
 begin
 
  inherited Create;
 
- fBehaviour:=aBehaviour;
+ fBehavior:=aBehavior;
  fEchoExtendedMasterSecret:=aEchoExtendedMasterSecret;
 
  fRandomGenerator:=TRNLRandomGenerator.Create;
@@ -832,15 +832,15 @@ procedure TRNLTestDTLSServer.EmitFlight;
 var Index:TRNLSizeInt;
 begin
 
- if fBehaviour=RNL_TEST_DTLS_SERVER_SILENT then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_SILENT then begin
   exit;
  end;
 
- if fFragmentThisFlight and (fBehaviour=RNL_TEST_DTLS_SERVER_REVERSED_FRAGMENTS) then begin
+ if fFragmentThisFlight and (fBehavior=RNL_TEST_DTLS_SERVER_REVERSED_FRAGMENTS) then begin
   for Index:=fCountEntries-1 downto 0 do begin
    EmitEntry(Index,SecondFragmentSize,true);
   end;
- end else if fFragmentThisFlight and (fBehaviour=RNL_TEST_DTLS_SERVER_OVERLAPPING_FRAGMENTS) then begin
+ end else if fFragmentThisFlight and (fBehavior=RNL_TEST_DTLS_SERVER_OVERLAPPING_FRAGMENTS) then begin
   for Index:=0 to fCountEntries-1 do begin
    EmitEntry(Index,FirstFragmentSize,false);
    EmitEntry(Index,SecondFragmentSize,false);
@@ -918,7 +918,7 @@ begin
  // Only this one message carries it in the header, which is what a real server does: everything
  // after the cookie exchange is 1.2 again
  fDTLS10RecordVersion:=
-  fBehaviour=RNL_TEST_DTLS_SERVER_HELLO_VERIFY_REQUEST_IN_A_DTLS10_RECORD;
+  fBehavior=RNL_TEST_DTLS_SERVER_HELLO_VERIFY_REQUEST_IN_A_DTLS10_RECORD;
  // DTLS 1.0 in the version field whatever is about to be spoken, which is what RFC 6347 section
  // 4.2.1 asks for and what makes the field useless to check
  Body[0]:=254;
@@ -937,9 +937,9 @@ function TRNLTestDTLSServer.SendsRawPublicKey:boolean;
 begin
  // The unasked one on purpose ignores what the client offered. Everything else only picks what
  // was in the list, which is what a server is allowed to do.
- result:=(fBehaviour=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_UNASKED) or
+ result:=(fBehavior=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_UNASKED) or
          (fClientOfferedRawPublicKey and
-          (fBehaviour in [RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY,
+          (fBehavior in [RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY,
                           RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_MALFORMED,
                           RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_STRANGER]));
 end;
@@ -970,7 +970,7 @@ begin
  Size:=2+SizeOf(fServerRandom);
  Body[Size]:=0;
  inc(Size);
- if fBehaviour=RNL_TEST_DTLS_SERVER_UNOFFERED_CIPHER_SUITE then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_UNOFFERED_CIPHER_SUITE then begin
   // TLS_RSA_WITH_AES_128_CBC_SHA, which this client neither offers nor could do
   Body[Size]:=$00;
   Body[Size+1]:=$2f;
@@ -991,12 +991,12 @@ begin
   Body[Size+3]:=0;
   inc(Size,4);
  end;
- if SendsRawPublicKey or (fBehaviour=RNL_TEST_DTLS_SERVER_UNKNOWN_CERTIFICATE_TYPE) then begin
+ if SendsRawPublicKey or (fBehavior=RNL_TEST_DTLS_SERVER_UNKNOWN_CERTIFICATE_TYPE) then begin
   Body[Size]:=0;
   Body[Size+1]:=TRNLUInt8(TRNLDTLS12ClientHello.EXTENSION_SERVER_CERTIFICATE_TYPE);
   Body[Size+2]:=0;
   Body[Size+3]:=1;
-  if fBehaviour=RNL_TEST_DTLS_SERVER_UNKNOWN_CERTIFICATE_TYPE then begin
+  if fBehavior=RNL_TEST_DTLS_SERVER_UNKNOWN_CERTIFICATE_TYPE then begin
    Body[Size+4]:=1;
   end else begin
    Body[Size+4]:=TRNLDTLS12ClientHello.CERTIFICATE_TYPE_RAW_PUBLIC_KEY;
@@ -1011,10 +1011,10 @@ begin
 
  // Certificate, leaf first and the intermediate above it. The root is what the client is given as
  // its anchor and is deliberately not sent, which is what a real chain looks like.
- if fBehaviour=RNL_TEST_DTLS_SERVER_UNTRUSTED_CERTIFICATE then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_UNTRUSTED_CERTIFICATE then begin
   Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafSignedByAStranger[0]));
   LeafSize:=SizeOf(TRNLTestCertificates.LeafSignedByAStranger);
- end else if fBehaviour=RNL_TEST_DTLS_SERVER_EXPIRED_CERTIFICATE then begin
+ end else if fBehavior=RNL_TEST_DTLS_SERVER_EXPIRED_CERTIFICATE then begin
   Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafExpired[0]));
   LeafSize:=SizeOf(TRNLTestCertificates.LeafExpired);
  end else begin
@@ -1024,7 +1024,7 @@ begin
  // RFC 7250 section 3: where a bare key was agreed, the uint24 encloses the key itself and there
  // is no list of anything inside it
  if SendsRawPublicKey then begin
-  if fBehaviour=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_MALFORMED then begin
+  if fBehavior=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_MALFORMED then begin
    // A SEQUENCE header promising more than follows, which reads as a key right up to the point
    // where it has to be one
    LeafSize:=4;
@@ -1032,7 +1032,7 @@ begin
    Chain[4]:=$59;
    Chain[5]:=$30;
    Chain[6]:=$13;
-  end else if fBehaviour=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_STRANGER then begin
+  end else if fBehavior=RNL_TEST_DTLS_SERVER_RAW_PUBLIC_KEY_STRANGER then begin
    LeafSize:=SizeOf(TRNLTestCertificates.StrangerPublicKeyInfo);
    Move(TRNLTestCertificates.StrangerPublicKeyInfo[0],Chain[3],LeafSize);
   end else begin
@@ -1070,7 +1070,7 @@ begin
  end;
 
  // ServerKeyExchange
- if fBehaviour=RNL_TEST_DTLS_SERVER_UNOFFERED_CURVE then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_UNOFFERED_CURVE then begin
   // secp521r1, which is a real curve and one this client does not carry
   NamedCurve:=25;
  end else begin
@@ -1088,7 +1088,7 @@ begin
  Size:=SizeOf(fClientRandom)+SizeOf(fServerRandom);
  Move(Body[0],Signed[Size],ParametersSize);
  inc(Size,ParametersSize);
- if fBehaviour=RNL_TEST_DTLS_SERVER_BAD_KEY_EXCHANGE_SIGNATURE then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_BAD_KEY_EXCHANGE_SIGNATURE then begin
   // Signed over parameters other than the ones which go out. The signature is a perfectly good one
   // over something else, which is exactly the shape of the attack the check is there for.
   Signed[Size-1]:=Signed[Size-1] xor 1;
@@ -1144,14 +1144,14 @@ begin
  if not fKeySchedule.DeriveVerifyData(VerifyData,false,TranscriptHash,SizeOf(TranscriptHash)) then begin
   exit;
  end;
- if fBehaviour=RNL_TEST_DTLS_SERVER_WRONG_VERIFY_DATA then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_WRONG_VERIFY_DATA then begin
   VerifyData[0]:=VerifyData[0] xor 1;
  end;
 
  BeginFlight;
  fFragmentThisFlight:=false;
 
- if fBehaviour=RNL_TEST_DTLS_SERVER_FINISHED_WITHOUT_CHANGE_CIPHER_SPEC then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_FINISHED_WITHOUT_CHANGE_CIPHER_SPEC then begin
   // In the clear and with no key change in front of it, which is a server proposing that the whole
   // exchange be taken on trust
   if not AppendMessage(TRNLDTLS12Handshake.TYPE_FINISHED,VerifyData[0],SizeOf(VerifyData),
@@ -1172,7 +1172,7 @@ begin
  fBuiltServerFinishedFlight:=true;
  result:=true;
 
- if (fBehaviour=RNL_TEST_DTLS_SERVER_LOSES_ITS_LAST_FLIGHT) and not fLostTheLastFlight then begin
+ if (fBehavior=RNL_TEST_DTLS_SERVER_LOSES_ITS_LAST_FLIGHT) and not fLostTheLastFlight then begin
   fLostTheLastFlight:=true;
   exit;
  end;
@@ -1237,19 +1237,19 @@ begin
   end;
  end;
 
- if (not HasCookie) and (fBehaviour<>RNL_TEST_DTLS_SERVER_WITHOUT_COOKIE_EXCHANGE) then begin
+ if (not HasCookie) and (fBehavior<>RNL_TEST_DTLS_SERVER_WITHOUT_COOKIE_EXCHANGE) then begin
   BuildHelloVerifyRequest;
   fSentHelloVerifyRequest:=true;
   exit;
  end;
 
  if fSentHelloVerifyRequest and
-    (fBehaviour=RNL_TEST_DTLS_SERVER_SECOND_HELLO_VERIFY_REQUEST) then begin
+    (fBehavior=RNL_TEST_DTLS_SERVER_SECOND_HELLO_VERIFY_REQUEST) then begin
   BuildHelloVerifyRequest;
   exit;
  end;
 
- if fBehaviour=RNL_TEST_DTLS_SERVER_FATAL_ALERT then begin
+ if fBehavior=RNL_TEST_DTLS_SERVER_FATAL_ALERT then begin
   // handshake_failure, which is what a server says when nothing it can do overlaps with what was
   // offered. Not a flight and not a handshake message: an alert is a content type of its own.
   BeginFlight;
@@ -1276,7 +1276,7 @@ begin
  // A repeated ClientHello gets the flight which was already built, message sequence numbers and
  // all. Building a second one with fresh numbers is what a naive stub does, and the client would
  // wait for the missing ones for ever.
- if (fBehaviour=RNL_TEST_DTLS_SERVER_LOSES_ITS_FIRST_FLIGHT) and not fLostTheFirstFlight then begin
+ if (fBehavior=RNL_TEST_DTLS_SERVER_LOSES_ITS_FIRST_FLIGHT) and not fLostTheFirstFlight then begin
   fLostTheFirstFlight:=true;
   exit;
  end;
@@ -1534,13 +1534,13 @@ begin
  QueuePacking;
 end;
 
-constructor TRNLTestDTLS13Server.Create(const aBehaviour:TRNLTestDTLS13ServerBehaviour);
+constructor TRNLTestDTLS13Server.Create(const aBehavior:TRNLTestDTLS13ServerBehavior);
 var Index:TRNLSizeInt;
 begin
 
  inherited Create;
 
- fBehaviour:=aBehaviour;
+ fBehavior:=aBehavior;
  fRandomGenerator:=TRNLRandomGenerator.Create;
  fRandomGenerator.GetRandomBytes(fServerRandom,SizeOf(fServerRandom));
 
@@ -1696,11 +1696,11 @@ procedure TRNLTestDTLS13Server.EmitFlight;
 var Index:TRNLSizeInt;
 begin
 
- if fBehaviour=RNL_TEST_DTLS13_SERVER_SILENT then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_SILENT then begin
   exit;
  end;
 
- if fBehaviour=RNL_TEST_DTLS13_SERVER_REVERSED_FRAGMENTS then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_REVERSED_FRAGMENTS then begin
   // The ServerHello leads, and everything behind it goes backwards. That it has to lead is not a
   // convenience: the keys protecting the rest of the flight are derived from it, so a record of
   // the encrypted part arriving before it cannot be opened by anyone at all. This client drops
@@ -1774,13 +1774,13 @@ begin
 
  Writer.Initialize(Body,SizeOf(Body));
  Writer.WriteUInt16(TRNLDTLS13ClientHello.VERSION_DTLS12);
- if fBehaviour=RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
   Writer.WriteBytes(TRNLDTLS13ServerHello.HelloRetryRequestRandom,32);
  end else begin
   Writer.WriteBytes(fServerRandom,32);
  end;
  Writer.WriteUInt8(0);
- if fBehaviour=RNL_TEST_DTLS13_SERVER_UNOFFERED_CIPHER_SUITE then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_UNOFFERED_CIPHER_SUITE then begin
   Writer.WriteUInt16($1301);
  end else begin
   Writer.WriteUInt16(TRNLDTLS13ClientHello.CIPHER_SUITE_CHACHA20_POLY1305_SHA256);
@@ -1788,12 +1788,12 @@ begin
  Writer.WriteUInt8(0);
 
  Group:=fGroup;
- if fBehaviour=RNL_TEST_DTLS13_SERVER_UNOFFERED_GROUP then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_UNOFFERED_GROUP then begin
   Group:=$0018;
  end;
 
  Extensions:=Writer.BeginVector16;
- if fBehaviour<>RNL_TEST_DTLS13_SERVER_WITHOUT_SUPPORTED_VERSIONS then begin
+ if fBehavior<>RNL_TEST_DTLS13_SERVER_WITHOUT_SUPPORTED_VERSIONS then begin
   Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS);
   Inner:=Writer.BeginVector16;
   Writer.WriteUInt16(TRNLDTLS13ClientHello.VERSION_DTLS13);
@@ -1802,7 +1802,7 @@ begin
  Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_KEY_SHARE);
  Inner:=Writer.BeginVector16;
  Writer.WriteUInt16(Group);
- if fBehaviour<>RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
+ if fBehavior<>RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
   Size:=Writer.BeginVector16;
   if fGroup=TRNLDTLS13ClientHello.GROUP_X25519 then begin
    Writer.WriteBytes(fX25519PublicKey,SizeOf(TRNLKey));
@@ -1824,7 +1824,7 @@ begin
  end;
 
  // A HelloRetryRequest ends the exchange here: this stub sends one and waits to be told off
- if fBehaviour=RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
   result:=true;
   exit;
  end;
@@ -1859,9 +1859,9 @@ end;
 
 function TRNLTestDTLS13Server.SendsRawPublicKey:boolean;
 begin
- result:=(fBehaviour=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_UNASKED) or
+ result:=(fBehavior=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_UNASKED) or
          (fClientOfferedRawPublicKey and
-          (fBehaviour in [RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY,
+          (fBehavior in [RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY,
                           RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_MALFORMED,
                           RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_STRANGER,
                           RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_TWO_ENTRIES]));
@@ -1889,10 +1889,10 @@ begin
  // EncryptedExtensions, which is where RFC 7250 puts the answer in 1.3 - empty otherwise
  Writer.Initialize(Body,SizeOf(Body));
  Inner:=Writer.BeginVector16;
- if SendsRawPublicKey or (fBehaviour=RNL_TEST_DTLS13_SERVER_UNKNOWN_CERTIFICATE_TYPE) then begin
+ if SendsRawPublicKey or (fBehavior=RNL_TEST_DTLS13_SERVER_UNKNOWN_CERTIFICATE_TYPE) then begin
   Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_SERVER_CERTIFICATE_TYPE);
   Writer.WriteUInt16(1);
-  if fBehaviour=RNL_TEST_DTLS13_SERVER_UNKNOWN_CERTIFICATE_TYPE then begin
+  if fBehavior=RNL_TEST_DTLS13_SERVER_UNKNOWN_CERTIFICATE_TYPE then begin
    Writer.WriteUInt8(1);
   end else begin
    Writer.WriteUInt8(TRNLDTLS13ClientHello.CERTIFICATE_TYPE_RAW_PUBLIC_KEY);
@@ -1905,7 +1905,7 @@ begin
 
  // Certificate: an empty request context, then the leaf and the intermediate, each with an empty
  // extension list
- if fBehaviour=RNL_TEST_DTLS13_SERVER_UNTRUSTED_CERTIFICATE then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_UNTRUSTED_CERTIFICATE then begin
   Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafSignedByAStranger[0]));
   LeafSize:=SizeOf(TRNLTestCertificates.LeafSignedByAStranger);
  end else begin
@@ -1918,17 +1918,17 @@ begin
  Writer.WriteUInt8(0);
  if SendsRawPublicKey then begin
   // RFC 8446 section 4.4.2 keeps this framing for a bare key and allows one entry in it
-  if fBehaviour=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_MALFORMED then begin
+  if fBehavior=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_MALFORMED then begin
    Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafPublicKeyInfo[0]));
    LeafSize:=4;
-  end else if fBehaviour=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_STRANGER then begin
+  end else if fBehavior=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_STRANGER then begin
    Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.StrangerPublicKeyInfo[0]));
    LeafSize:=SizeOf(TRNLTestCertificates.StrangerPublicKeyInfo);
   end else begin
    Leaf:=PRNLUInt8Array(TRNLPointer(@TRNLTestCertificates.LeafPublicKeyInfo[0]));
    LeafSize:=SizeOf(TRNLTestCertificates.LeafPublicKeyInfo);
   end;
-  if fBehaviour=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_TWO_ENTRIES then begin
+  if fBehavior=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_TWO_ENTRIES then begin
    Size:=((3+LeafSize+2)*2);
   end else begin
    Size:=3+LeafSize+2;
@@ -1937,7 +1937,7 @@ begin
   Writer.WriteUInt24(LeafSize);
   Writer.WriteBytes(Leaf^[0],LeafSize);
   Writer.WriteUInt16(0);
-  if fBehaviour=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_TWO_ENTRIES then begin
+  if fBehavior=RNL_TEST_DTLS13_SERVER_RAW_PUBLIC_KEY_TWO_ENTRIES then begin
    Writer.WriteUInt24(LeafSize);
    Writer.WriteBytes(Leaf^[0],LeafSize);
    Writer.WriteUInt16(0);
@@ -1961,7 +1961,7 @@ begin
  // CertificateVerify over the transcript as it stands, which is everything up to and including
  // the Certificate
  fTranscript.Snapshot(Hash);
- if fBehaviour=RNL_TEST_DTLS13_SERVER_BAD_CERTIFICATE_VERIFY then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_BAD_CERTIFICATE_VERIFY then begin
   Hash[0]:=Hash[0] xor 1;
  end;
  if not TRNLDTLS13CertificateVerify.BuildSignedContent(SignedContent,SignedSize,
@@ -1996,7 +1996,7 @@ begin
                                                 Hash,TRNLSizeUInt(SizeOf(Hash))) then begin
   exit;
  end;
- if fBehaviour=RNL_TEST_DTLS13_SERVER_WRONG_VERIFY_DATA then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_WRONG_VERIFY_DATA then begin
   VerifyData[0]:=VerifyData[0] xor 1;
  end;
  if not AppendMessage(20,VerifyData,SizeOf(VerifyData),EpochHandshake,true) then begin
@@ -2034,7 +2034,7 @@ begin
   exit;
  end;
 
- if fBehaviour=RNL_TEST_DTLS13_SERVER_SECP256R1 then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_SECP256R1 then begin
   WantedGroup:=TRNLDTLS13ClientHello.GROUP_SECP256R1;
  end else begin
   WantedGroup:=TRNLDTLS13ClientHello.GROUP_X25519;
@@ -2098,7 +2098,7 @@ begin
  fTranscript.Initialize;
  fTranscript.AddMessage(1,aBody,aBodySize);
 
- if fBehaviour=RNL_TEST_DTLS13_SERVER_FATAL_ALERT then begin
+ if fBehavior=RNL_TEST_DTLS13_SERVER_FATAL_ALERT then begin
   BeginFlight;
   fFlight[0]:=2;
   fFlight[1]:=40;
@@ -2112,11 +2112,11 @@ begin
   exit;
  end;
 
- if fBehaviour<>RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
+ if fBehavior<>RNL_TEST_DTLS13_SERVER_HELLO_RETRY_REQUEST then begin
   if not BuildRestOfFlight then begin
    exit;
   end;
-  if fBehaviour=RNL_TEST_DTLS13_SERVER_MESSAGES_OUT_OF_ORDER then begin
+  if fBehavior=RNL_TEST_DTLS13_SERVER_MESSAGES_OUT_OF_ORDER then begin
    // Certificate before EncryptedExtensions, which is the one ordering a client must refuse even
    // though every message in it is perfectly well formed
    fEntries[1].MessageSequence:=fEntries[2].MessageSequence;
@@ -2126,7 +2126,7 @@ begin
 
  fBuiltFlight:=true;
 
- if (fBehaviour=RNL_TEST_DTLS13_SERVER_LOSES_ITS_FLIGHT) and not fLostAFlight then begin
+ if (fBehavior=RNL_TEST_DTLS13_SERVER_LOSES_ITS_FLIGHT) and not fLostAFlight then begin
   fLostAFlight:=true;
   exit;
  end;

@@ -778,7 +778,7 @@ const RNL_PROTOCOL_VERSION_MAJOR=1;
       RNL_STUN_ATTRIBUTE_FINGERPRINT=TRNLUInt16($8028);
       // RFC 5780. CHANGE-REQUEST asks the server to answer from somewhere else, OTHER-ADDRESS is
       // where that somewhere else is, and RESPONSE-ORIGIN says where an answer actually came
-      // from. All three together are what makes the filtering behaviour determinable.
+      // from. All three together are what makes the filtering behavior determinable.
       RNL_STUN_ATTRIBUTE_CHANGE_REQUEST=TRNLUInt16($0003);
       RNL_STUN_ATTRIBUTE_RESPONSE_ORIGIN=TRNLUInt16($802b);
       RNL_STUN_ATTRIBUTE_OTHER_ADDRESS=TRNLUInt16($802c);
@@ -2623,7 +2623,7 @@ type PRNLVersion=^TRNLVersion;
        function HasRSAPublicKey:boolean;
        // False for anything at all which does not add up, including an extension marked critical
        // which this code does not know. RFC 5280 section 4.2 is explicit about that one, and it is
-       // the difference between ignoring a constraint and refusing to pretend it was honoured.
+       // the difference between ignoring a constraint and refusing to pretend it was honored.
        function Parse(const aData;const aDataSize:TRNLSizeUInt):boolean;
        // A SubjectPublicKeyInfo on its own, which is what RFC 7250 sends instead of a certificate.
        // Everything but the key is left zero, and that is the whole of it: there is no issuer, no
@@ -2703,7 +2703,7 @@ type PRNLVersion=^TRNLVersion;
        class function VerifySignature(const aCertificate,aIssuer:TRNLX509Certificate):boolean; static;
        // The dNSName entries of the subjectAltName, matched the way RFC 6125 wants them matched.
        // The common name is deliberately not consulted: it has not been a source of host names
-       // since 2011, and honouring it is how a certificate for one thing gets accepted for another.
+       // since 2011, and honoring it is how a certificate for one thing gets accepted for another.
        class function MatchesHostName(const aCertificate:TRNLX509Certificate;
                                       const aHostName:TRNLRawByteString):boolean; static;
        // Whether one certificate was issued by another, which is a comparison of encoded names and
@@ -5054,7 +5054,7 @@ type PRNLVersion=^TRNLVersion;
      // covered too. Nothing on the wire changes: the signature stays the same size at the same
      // place, only its input is different. That is what makes a mode switch cheap enough to have.
      //
-     //   OFF       protocol version 1.0.0, byte for byte the behaviour of every earlier release
+     //   OFF       protocol version 1.0.0, byte for byte the behavior of every earlier release
      //   ALLOWED   speaks both, so an existing installation can be migrated without downtime.
      //             Deliberately downgrade attackable: an on path attacker rewrites the cleartext
      //             version back to 1.0.0 and the counter side follows, which cannot be prevented
@@ -6324,17 +6324,17 @@ type PRNLVersion=^TRNLVersion;
      TRNLSTUNXORMask=array[0..15] of TRNLUInt8;
 
      // How the NAT in front of this host chooses the external address it presents a socket under.
-     // RFC 4787 calls this the mapping behaviour, and it is the half that decides whether a server
+     // RFC 4787 calls this the mapping behavior, and it is the half that decides whether a server
      // reflexive candidate is worth anything: only a NAT which keeps one mapping per socket, no
      // matter who the socket writes to, presents a peer the same address a STUN server saw.
      //
-     // The other half, the filtering behaviour, decides whether the counter side has to punch
+     // The other half, the filtering behavior, decides whether the counter side has to punch
      // first. It cannot be told from binding requests alone, because it takes a party willing to
      // answer from an address this host never wrote to, so it is deliberately not guessed at here.
      //
      // The order is the order of decreasing usefulness for punching, so comparisons mean something.
-     PRNLNATMappingBehaviour=^TRNLNATMappingBehaviour;
-     TRNLNATMappingBehaviour=
+     PRNLNATMappingBehavior=^TRNLNATMappingBehavior;
+     TRNLNATMappingBehavior=
       (
        // Nothing was determined, which includes the case of only one server having answered
        RNL_NAT_MAPPING_BEHAVIOUR_UNKNOWN,
@@ -6353,13 +6353,13 @@ type PRNLVersion=^TRNLVersion;
       );
 
      // The other half of RFC 4787: who a NAT lets back in. This decides whether the counter side has
-     // to punch first, where the mapping behaviour decides whether its address is worth anything.
+     // to punch first, where the mapping behavior decides whether its address is worth anything.
      //
      // Determining it takes a server willing to answer from an address this host never wrote to,
      // which is what RFC 5780 CHANGE-REQUEST asks for. Not every server can do it, so UNKNOWN is a
      // perfectly ordinary outcome and not a failure.
-     PRNLNATFilteringBehaviour=^TRNLNATFilteringBehaviour;
-     TRNLNATFilteringBehaviour=
+     PRNLNATFilteringBehavior=^TRNLNATFilteringBehavior;
+     TRNLNATFilteringBehavior=
       (
        RNL_NAT_FILTERING_BEHAVIOUR_UNKNOWN,
        // Anything gets back in once the inside has written anywhere. The classic full cone.
@@ -6428,13 +6428,13 @@ type PRNLVersion=^TRNLVersion;
 
      PRNLNATDetectionResult=^TRNLNATDetectionResult;
      TRNLNATDetectionResult=record
-      // Whether a single server answered at all. The behaviour can still be UNKNOWN with this set,
+      // Whether a single server answered at all. The behavior can still be UNKNOWN with this set,
       // which is the case where the mapping is known but nothing could be concluded about it.
       Success:boolean;
-      Behaviour:TRNLNATMappingBehaviour;
+      Behavior:TRNLNATMappingBehavior;
       // Only ever anything but UNKNOWN if the server offered OTHER-ADDRESS, which is what says it can
       // answer from somewhere else at all
-      FilteringBehaviour:TRNLNATFilteringBehaviour;
+      FilteringBehavior:TRNLNATFilteringBehavior;
       SupportsRFC5780:boolean;
       // What the socket is bound to and what the first answering server saw it as. The difference
       // between the two is the NAT.
@@ -6445,13 +6445,13 @@ type PRNLVersion=^TRNLVersion;
       SocketIndex:TRNLSizeInt;
      end;
 
-     // Pure arithmetic over the two behaviours, so it sits here and not on the host
+     // Pure arithmetic over the two behaviors, so it sits here and not on the host
      PRNLNATUtils=^TRNLNATUtils;
      TRNLNATUtils=record
       public
-       // The counter side's behaviour travels over the same signalling as its candidates do, so
+       // The counter side's behavior travels over the same signalling as its candidates do, so
        // both are available before the first packet is sent.
-       class function PredictHolePunchingViability(const aLocal,aRemote:TRNLNATMappingBehaviour):TRNLHolePunchingViability; static;
+       class function PredictHolePunchingViability(const aLocal,aRemote:TRNLNATMappingBehavior):TRNLHolePunchingViability; static;
      end;
 
      TRNLNetwork=class
@@ -7841,7 +7841,7 @@ type PRNLVersion=^TRNLVersion;
 
        // How long an unreliable block packet may wait on the way out before it is thrown away
        // instead of sent, in milliseconds. Zero switches it off, which is the default: dropping data
-       // which an application has handed over is a change of behaviour, so it is asked for and not
+       // which an application has handed over is a change of behavior, so it is asked for and not
        // assumed. Expressed in time and not in bytes, because for game state it is the age which
        // makes it worthless, and a byte bound would be an arbitrary number
        fMaximumOutgoingUnreliableMessageAge:TRNLUInt32;
@@ -7905,7 +7905,7 @@ type PRNLVersion=^TRNLVersion;
 
        // Behind a relay every client arrives under the same host address and would share one
        // bucket, so a single connection spammer would lock out every other client of that relay
-       // and the flooding defence could no longer tell an attacker from a neighbour. Addresses
+       // and the flooding defence could no longer tell an attacker from a neighbor. Addresses
        // named here get a bucket of their own instead, which is honest about not being able to
        // tell them apart rather than pretending it can.
        fRelayHostAddresses:TRNLHostRelayAddresses;
@@ -8184,11 +8184,11 @@ type PRNLVersion=^TRNLVersion;
        //
        // Blocking and reading from the host's own socket, exactly like GatherCandidates and for
        // the same reason, so it belongs between Start and the first Service call.
-       function DetectNATMappingBehaviour(const aSTUNServers:array of TRNLAddress;
+       function DetectNATMappingBehavior(const aSTUNServers:array of TRNLAddress;
                                           out aResult:TRNLNATDetectionResult;
                                           const aTimeoutMilliseconds:TRNLInt64=1000):boolean;
        // Asks a STUN server what it sees one of this host's sockets as, without stopping the host.
-       // GatherCandidates and DetectNATMappingBehaviour both wait for their answers and therefore have
+       // GatherCandidates and DetectNATMappingBehavior both wait for their answers and therefore have
        // to have the socket to themselves, which makes them startup tools; this one belongs to the
        // running state, where a reflexive candidate has to be renewed after the path has changed.
        //
@@ -8330,10 +8330,10 @@ type PRNLVersion=^TRNLVersion;
        // round. The unreliable channels have no send window of their own, so without this one
        // round can turn an arbitrarily long outgoing message queue into an equally long burst of
        // datagrams. The remainder simply stays queued for the next round, so nothing is lost by
-       // it. Zero means no limit, which is the behaviour these channels had before.
+       // it. Zero means no limit, which is the behavior these channels had before.
        property MaximumUnreliableBlockPacketsPerDispatch:TRNLUInt32 read fMaximumUnreliableBlockPacketsPerDispatch write fMaximumUnreliableBlockPacketsPerDispatch;
        // How much of the handshake the signatures cover, see TRNLProtocolTranscriptBindingMode.
-       // OFF by default, which is byte for byte the behaviour of every earlier release. REQUIRED is
+       // OFF by default, which is byte for byte the behavior of every earlier release. REQUIRED is
        // the only setting under which the cleartext handshake fields are actually protected;
        // ALLOWED speaks both versions and is meant for migrating an existing installation, not as
        // a destination.
@@ -15720,7 +15720,7 @@ begin
  Move(RNLX509SelfTestLeaf,Damaged,SizeOf(Damaged));
  // The last byte of the keyUsage identifier, turned from 2.5.29.15 into 2.5.29.14. That makes it
  // subjectKeyIdentifier, which this code has no handling for - and it is still marked critical, so
- // it is a constraint which cannot be honoured and must not be waved through. Without this case the
+ // it is a constraint which cannot be honored and must not be waved through. Without this case the
  // rule is never exercised at all, because both critical extensions of the real certificate are
  // ones this code knows.
  Damaged[273]:=$0e;
@@ -16341,7 +16341,7 @@ const PreMasterSecret:array[0..31] of TRNLUInt8=
         $46,$cc,$04,$cb,$91,$e8,$34,$40,$56,$1b,$b2,$4b,
         $93,$c9,$b2,$0d,$6b,$fa,$d6,$f7
        );
-      // The same relay, asked on 2026-08-03 whether it honours RFC 7627. It does, and this handshake
+      // The same relay, asked on 2026-08-03 whether it honors RFC 7627. It does, and this handshake
       // ran to the end with a master secret derived that way - the server took the Finished computed
       // from it and sent back one which verified. That is the only anchor there can be for this
       // derivation, because RFC 7627 publishes no test vectors at all. src/tools/emsprobe.c.
@@ -25602,7 +25602,7 @@ var Outer,Certificate,TBS,Contents,Inner,Extensions,Extension:TRNLASN1Reader;
    end;
 
    // An extension marked critical which this code does not understand is a constraint it cannot
-   // honour, and honouring it by ignoring it is exactly the failure RFC 5280 section 4.2 forbids
+   // honor, and honoring it by ignoring it is exactly the failure RFC 5280 section 4.2 forbids
    if Critical and not Known then begin
     exit;
    end;
@@ -31501,7 +31501,7 @@ begin
    Derived:=fKeySchedule.DeriveExtendedMasterSecret(PreMasterSecret,fCurve.ElementSize,
                                                     SessionHash,SizeOf(SessionHash));
   end else begin
-   // RFC 7627 is offered every time and required of nobody. The measured relay does honour it, so
+   // RFC 7627 is offered every time and required of nobody. The measured relay does honor it, so
    // requiring it would work against that one - but a server which does not is not thereby an
    // attacker, and what the extension protects against is a triple handshake, which needs
    // resumption or renegotiation. This client does neither.
@@ -36589,7 +36589,7 @@ begin
 
  // A schedule which has fallen behind is caught up to the present rather than being allowed to build
  // up credit. Otherwise a connection which was idle for a minute would be entitled to a minute worth
- // of data in one burst, which is exactly the behaviour pacing exists to remove
+ // of data in one burst, which is exactly the behavior pacing exists to remove
  if fNextDepartureMicroseconds<Now then begin
   fNextDepartureMicroseconds:=Now;
  end;
@@ -37855,7 +37855,7 @@ begin
  result:=false;
 end;
 
-class function TRNLNATUtils.PredictHolePunchingViability(const aLocal,aRemote:TRNLNATMappingBehaviour):TRNLHolePunchingViability;
+class function TRNLNATUtils.PredictHolePunchingViability(const aLocal,aRemote:TRNLNATMappingBehavior):TRNLHolePunchingViability;
 begin
  if (aLocal=RNL_NAT_MAPPING_BEHAVIOUR_UNKNOWN) or
     (aRemote=RNL_NAT_MAPPING_BEHAVIOUR_UNKNOWN) then begin
@@ -49780,7 +49780,7 @@ begin
  SocketIndex:=aSocketIndex;
  // Minus one, or a socket which cannot carry that family, means falling back to whichever can. That
  // is what every caller which does not care about the socket passes, and it is also the honest
- // behaviour for a peer whose socket has gone away since.
+ // behavior for a peer whose socket has gone away since.
  if (SocketIndex<0) or
     (SocketIndex>=length(fSockets)) or
     (fSockets[SocketIndex].Socket=RNL_SOCKET_NULL) or
@@ -50295,7 +50295,7 @@ begin
  end;
 end;
 
-function TRNLHost.DetectNATMappingBehaviour(const aSTUNServers:array of TRNLAddress;
+function TRNLHost.DetectNATMappingBehavior(const aSTUNServers:array of TRNLAddress;
                                             out aResult:TRNLNATDetectionResult;
                                             const aTimeoutMilliseconds:TRNLInt64=1000):boolean;
 var SocketIndex,ServerIndex,ChosenSocket,FirstServerIndex:TRNLSizeInt;
@@ -50418,7 +50418,7 @@ var SocketIndex,ServerIndex,ChosenSocket,FirstServerIndex:TRNLSizeInt;
  end;
 
  // RFC 5780 section 4.4 and 4.5. Only ever reached with a server which offered OTHER-ADDRESS.
- procedure DetermineFilteringBehaviour(const aServerAddress:TRNLAddress);
+ procedure DetermineFilteringBehavior(const aServerAddress:TRNLAddress);
  var OtherAddress:TRNLAddress;
      SawOtherAddress:boolean;
  begin
@@ -50428,7 +50428,7 @@ var SocketIndex,ServerIndex,ChosenSocket,FirstServerIndex:TRNLSizeInt;
   if AskWithChangeRequest(aServerAddress,
                           RNL_STUN_CHANGE_REQUEST_IP or RNL_STUN_CHANGE_REQUEST_PORT,
                           OtherAddress,SawOtherAddress) then begin
-   aResult.FilteringBehaviour:=RNL_NAT_FILTERING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
+   aResult.FilteringBehavior:=RNL_NAT_FILTERING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
    exit;
   end;
 
@@ -50437,9 +50437,9 @@ var SocketIndex,ServerIndex,ChosenSocket,FirstServerIndex:TRNLSizeInt;
   if AskWithChangeRequest(aServerAddress,
                           RNL_STUN_CHANGE_REQUEST_PORT,
                           OtherAddress,SawOtherAddress) then begin
-   aResult.FilteringBehaviour:=RNL_NAT_FILTERING_BEHAVIOUR_ADDRESS_DEPENDENT;
+   aResult.FilteringBehavior:=RNL_NAT_FILTERING_BEHAVIOUR_ADDRESS_DEPENDENT;
   end else begin
-   aResult.FilteringBehaviour:=RNL_NAT_FILTERING_BEHAVIOUR_ADDRESS_AND_PORT_DEPENDENT;
+   aResult.FilteringBehavior:=RNL_NAT_FILTERING_BEHAVIOUR_ADDRESS_AND_PORT_DEPENDENT;
   end;
 
  end;
@@ -50447,8 +50447,8 @@ var SocketIndex,ServerIndex,ChosenSocket,FirstServerIndex:TRNLSizeInt;
 begin
 
  FillChar(aResult,SizeOf(TRNLNATDetectionResult),#0);
- aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_UNKNOWN;
- aResult.FilteringBehaviour:=RNL_NAT_FILTERING_BEHAVIOUR_UNKNOWN;
+ aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_UNKNOWN;
+ aResult.FilteringBehavior:=RNL_NAT_FILTERING_BEHAVIOUR_UNKNOWN;
  aResult.SupportsRFC5780:=false;
  aResult.SocketIndex:=-1;
  result:=false;
@@ -50501,9 +50501,9 @@ begin
  result:=true;
 
  if IsOwnAddress(aResult.MappedAddress) then begin
-  aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_NONE;
+  aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_NONE;
   // No nat in the way, so nothing filters and there is nothing to probe for
-  aResult.FilteringBehaviour:=RNL_NAT_FILTERING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
+  aResult.FilteringBehavior:=RNL_NAT_FILTERING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
   exit;
  end;
 
@@ -50513,7 +50513,7 @@ begin
  if AskWithChangeRequest(aSTUNServers[FirstServerIndex],0,OtherAddress,SawOtherAddress) and
     SawOtherAddress then begin
   aResult.SupportsRFC5780:=true;
-  DetermineFilteringBehaviour(aSTUNServers[FirstServerIndex]);
+  DetermineFilteringBehavior(aSTUNServers[FirstServerIndex]);
  end;
 
  // A server on another host. Only a different host answers the question; a different port of the
@@ -50524,15 +50524,15 @@ begin
      Ask(ServerIndex,OtherMapped) then begin
    if OtherMapped.Host.Equals(aResult.MappedAddress.Host) and
       (OtherMapped.Port=aResult.MappedAddress.Port) then begin
-    aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
+    aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_ENDPOINT_INDEPENDENT;
    end else begin
-    aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_DESTINATION_DEPENDENT;
+    aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_DESTINATION_DEPENDENT;
    end;
    break;
   end;
  end;
 
- if aResult.Behaviour<>RNL_NAT_MAPPING_BEHAVIOUR_DESTINATION_DEPENDENT then begin
+ if aResult.Behavior<>RNL_NAT_MAPPING_BEHAVIOUR_DESTINATION_DEPENDENT then begin
   exit;
  end;
 
@@ -50545,9 +50545,9 @@ begin
      Ask(ServerIndex,OtherMapped) then begin
    if OtherMapped.Host.Equals(aResult.MappedAddress.Host) and
       (OtherMapped.Port=aResult.MappedAddress.Port) then begin
-    aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_ADDRESS_DEPENDENT;
+    aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_ADDRESS_DEPENDENT;
    end else begin
-    aResult.Behaviour:=RNL_NAT_MAPPING_BEHAVIOUR_ADDRESS_AND_PORT_DEPENDENT;
+    aResult.Behavior:=RNL_NAT_MAPPING_BEHAVIOUR_ADDRESS_AND_PORT_DEPENDENT;
    end;
    break;
   end;
@@ -51262,7 +51262,7 @@ begin
  // one drops its attempt and lets the incoming request through. The comparison is antisymmetric, so
  // exactly one of the two gives way, and neither needs a field the protocol does not have.
  //
- // Equal salts are two to the power of minus sixty four and are left alone, which is the behaviour
+ // Equal salts are two to the power of minus sixty four and are left alone, which is the behavior
  // there was before any of this.
  OwnAttempt:=FindOwnPendingAttemptTowards(fReceivedAddress);
  if assigned(OwnAttempt) then begin
@@ -55079,7 +55079,7 @@ end;
 {$else}
 var WriteSet,ErrorSet:TRNLSocketSet;
 begin
- // No poll here, so this is the old behaviour including its limits
+ // No poll here, so this is the old behavior including its limits
  result:=RNLSocketSelectWriteError(aSocket,WriteSet,ErrorSet,aTimeout);
 end;
 {$ifend}

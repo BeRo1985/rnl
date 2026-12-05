@@ -588,7 +588,7 @@ begin
      CheckAtLeastInt64(BoundAddress.Port,1,
                        'and it has to report the port the system really handed out, not zero');
 
-     // The same defect once more, in the neighbouring function, and found the same way: by an
+     // The same defect once more, in the neighboring function, and found the same way: by an
      // application believing the answer. AddressGetHost read getnameinfo(..)<>0, and getnameinfo
      // returns zero on success like getaddrinfo does, so the result was the exact opposite of the
      // truth in all three branches. Nothing inside RNL noticed, because the buffer is filled either
@@ -622,14 +622,14 @@ end;
 // family since the beginning; this one did not, and that was the whole gap.
 //
 // Numeric addresses throughout, so nothing here depends on a resolver, a hosts file or a network.
-procedure TestAddressResolutionHonoursTheAskedFamily;
+procedure TestAddressResolutionHonorsTheAskedFamily;
 var Instance:TRNLInstance;
     Network:TRNLRealNetwork;
     Address:TRNLAddress;
     HasIPV6:boolean;
 begin
 
- TestBegin('resolving an address honours the family it was asked for');
+ TestBegin('resolving an address honors the family it was asked for');
  try
 
   Instance:=TRNLInstance.Create;
@@ -775,7 +775,7 @@ begin
 end;
 
 // ---------------------------------------------------------------------------------------
-// Retransmission behaviour
+// Retransmission behavior
 // ---------------------------------------------------------------------------------------
 
 // Exactly one datagram of exactly known content gets lost, so that the measured time is the
@@ -1957,7 +1957,7 @@ end;
 
 
 // ---------------------------------------------------------------------------------------
-// Container behaviour
+// Container behavior
 // ---------------------------------------------------------------------------------------
 
 // The queues of RNL back up in exactly the situations which matter most: a peer which stops
@@ -3061,7 +3061,7 @@ end;
 // All four simulated NAT kinds are put through it, which is what makes the result meaningful: the
 // three restricting ones differ in their filtering and share their mapping, so a detection which
 // confused the two halves would have to get at least one of them wrong.
-procedure TestNATMappingBehaviourIsDetectedForEveryNATKind;
+procedure TestNATMappingBehaviorIsDetectedForEveryNATKind;
 const INSIDE_HOST='127.0.0.1';
       INSIDE_PORT=18530;
       EXTERNAL_HOST='198.51.100.9';
@@ -3070,11 +3070,11 @@ const INSIDE_HOST='127.0.0.1';
       STUN_PORT_A=3478;
       STUN_PORT_B=3479;
 var Watchdog:TRNLTestWatchdog;
-    Behaviour:TRNLNATMappingBehaviour;
+    Behavior:TRNLNATMappingBehavior;
 
- function NameOf(const aBehaviour:TRNLNATMappingBehaviour):TRNLRawByteString;
+ function NameOf(const aBehavior:TRNLNATMappingBehavior):TRNLRawByteString;
  begin
-  case aBehaviour of
+  case aBehavior of
    RNL_NAT_MAPPING_BEHAVIOUR_NONE:begin
     result:='none';
    end;
@@ -3105,7 +3105,7 @@ var Watchdog:TRNLTestWatchdog;
      VirtualNetwork:TRNLVirtualNetwork;
      NAT:TRNLTestNATNetwork;
      Network:TRNLNetwork;
-     BehaviourServer:TRNLTestSTUNBehaviourServer;
+     BehaviorServer:TRNLTestSTUNBehaviorServer;
      Host:TRNLHost;
      Inside:TRNLAddress;
      Servers:array[0..2] of TRNLAddress;
@@ -3146,9 +3146,9 @@ var Watchdog:TRNLTestWatchdog;
      end;
 
      // One server on two addresses and two ports, which is what RFC 5780 asks of a server that is to
-     // be usable for behaviour discovery - and at the same time exactly the three combinations the
+     // be usable for behavior discovery - and at the same time exactly the three combinations the
      // mapping detection needs. It reports what it actually sees, so the translation is visible.
-     BehaviourServer:=TRNLTestSTUNBehaviourServer.Create(Instance,Network,
+     BehaviorServer:=TRNLTestSTUNBehaviorServer.Create(Instance,Network,
                                                          Servers[0].Host,Servers[1].Host,
                                                          STUN_PORT_A,STUN_PORT_B,
                                                          true);
@@ -3160,14 +3160,14 @@ var Watchdog:TRNLTestWatchdog;
        Host.Address.Port:=Inside.Port;
        Host.Start(RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY);
 
-       result:=Host.DetectNATMappingBehaviour(Servers,aResult,1000);
+       result:=Host.DetectNATMappingBehavior(Servers,aResult,1000);
 
       finally
        FreeAndNil(Host);
       end;
 
      finally
-      FreeAndNil(BehaviourServer);
+      FreeAndNil(BehaviorServer);
      end;
 
     finally
@@ -3183,9 +3183,9 @@ var Watchdog:TRNLTestWatchdog;
 
  end;
 
- function FilteringNameOf(const aBehaviour:TRNLNATFilteringBehaviour):TRNLRawByteString;
+ function FilteringNameOf(const aBehavior:TRNLNATFilteringBehavior):TRNLRawByteString;
  begin
-  case aBehaviour of
+  case aBehavior of
    RNL_NAT_FILTERING_BEHAVIOUR_ENDPOINT_INDEPENDENT:begin
     result:='endpoint independent';
    end;
@@ -3203,8 +3203,8 @@ var Watchdog:TRNLTestWatchdog;
 
  procedure CheckKind(const aBehindNAT:boolean;
                      const aKind:TRNLTestNATKind;
-                     const aExpected:TRNLNATMappingBehaviour;
-                     const aExpectedFiltering:TRNLNATFilteringBehaviour;
+                     const aExpected:TRNLNATMappingBehavior;
+                     const aExpectedFiltering:TRNLNATFilteringBehavior;
                      const aWhat:TRNLRawByteString;
                      const aExpectRFC5780:boolean=true);
  var DetectionResult:TRNLNATDetectionResult;
@@ -3215,24 +3215,24 @@ var Watchdog:TRNLTestWatchdog;
   Info(aWhat+': seen as '+TRNLRawByteString(DetectionResult.MappedAddress.ToString)+
        ' while bound to '+TRNLRawByteString(DetectionResult.LocalAddress.ToString)+
        ', '+TRNLRawByteString(IntToStr(DetectionResult.CountAnsweringServers))+
-       ' server(s) answered, mapping is '+NameOf(DetectionResult.Behaviour)+
-       ', filtering is '+FilteringNameOf(DetectionResult.FilteringBehaviour));
-  Check(DetectionResult.Behaviour=aExpected,
+       ' server(s) answered, mapping is '+NameOf(DetectionResult.Behavior)+
+       ', filtering is '+FilteringNameOf(DetectionResult.FilteringBehavior));
+  Check(DetectionResult.Behavior=aExpected,
         aWhat+': mapping has to come out as '+NameOf(aExpected)+
-        ', not as '+NameOf(DetectionResult.Behaviour));
+        ', not as '+NameOf(DetectionResult.Behavior));
   // The filtering half needs a server which can answer from somewhere else, so this also asserts that
   // the client noticed it could. Not asked at all where there is no nat: with the socket seen under
   // its own address there is nothing filtering, and two probes to establish that would be wasted.
   Check(DetectionResult.SupportsRFC5780=aExpectRFC5780,
         aWhat+': whether the other address was probed for has to match what the case calls for');
-  Check(DetectionResult.FilteringBehaviour=aExpectedFiltering,
+  Check(DetectionResult.FilteringBehavior=aExpectedFiltering,
         aWhat+': filtering has to come out as '+FilteringNameOf(aExpectedFiltering)+
-        ', not as '+FilteringNameOf(DetectionResult.FilteringBehaviour));
+        ', not as '+FilteringNameOf(DetectionResult.FilteringBehavior));
  end;
 
 begin
 
- TestBegin('the nat mapping behaviour is detected for every simulated nat kind');
+ TestBegin('the nat mapping behavior is detected for every simulated nat kind');
  Watchdog:=TRNLTestWatchdog.Create('nat mapping detection',180000);
  try
 
@@ -3738,7 +3738,7 @@ end;
 // reference and no external vector is needed.
 //
 // The second is the key handling of HMAC. RFC 2104 replaces a key longer than one block by its own
-// digest and zero pads a shorter one, so at exactly the block size the behaviour changes. Both
+// digest and zero pads a shorter one, so at exactly the block size the behavior changes. Both
 // sides of that are checked without an external vector too: a key of 65 bytes has to give the same
 // result as its digest used as the key, and a key of 64 bytes must not.
 procedure TestHashesStreamInChunksAndHMACHandlesKeyLengths;
@@ -5091,7 +5091,7 @@ var Watchdog:TRNLTestWatchdog;
   Expect('a path for another host',Chain,2,1,
          'other.test',RNL_TEST_CERTIFICATE_NOW,RNL_X509_VERDICT_WRONG_HOST_NAME);
 
-  // Zero is no clock, and a validity period which cannot be checked is not one which is honoured
+  // Zero is no clock, and a validity period which cannot be checked is not one which is honored
   Expect('a path checked without a clock',Chain,2,1,
          RNL_TEST_CERTIFICATE_HOST_NAME,0,RNL_X509_VERDICT_NO_CLOCK);
 
@@ -5393,7 +5393,7 @@ begin
 
      // The right user, the wrong password, which is the shape of the mistake a deployment actually
      // makes. The server is the correct one: what is under test is the client's reaction, not any
-     // misbehaviour of the server.
+     // misbehavior of the server.
      TURNNetwork:=TRNLTURNNetwork.Create(Instance,VirtualNetwork,TURNAddress,
                                          TURN_USERNAME,'not-the-password');
      try
@@ -5568,7 +5568,7 @@ var Watchdog:TRNLTestWatchdog;
   // the epoch test leaves this check green.
   //
   // Those tests are therefore not about the verdict but about which bytes are read on the way to it,
-  // and a behavioural test cannot see that. It was checked separately instead, by laying a record so
+  // and a behavioral test cannot see that. It was checked separately instead, by laying a record so
   // that it ends exactly at the border of an unreadable page: with the length bounds check the
   // record is refused without touching the page, and without it the read faults. That probe is not
   // in this suite because it needs mmap and would not build on Windows.
@@ -5963,14 +5963,14 @@ var Watchdog:TRNLTestWatchdog;
  // away. Asserted exactly rather than as an upper bound, because a handshake which quietly needed a
  // retransmission it should not have needed still completes.
  procedure Expect(const aWhat:TRNLRawByteString;
-                  const aBehaviour:TRNLTestDTLSServerBehaviour;
+                  const aBehavior:TRNLTestDTLSServerBehavior;
                   const aExtendedMasterSecret:boolean;
                   const aExpectedElapsed:TRNLUInt64);
  var Client:TRNLDTLS12Client;
      Server:TRNLTestDTLSServer;
      Elapsed:TRNLUInt64;
  begin
-  Server:=TRNLTestDTLSServer.Create(aBehaviour,aExtendedMasterSecret);
+  Server:=TRNLTestDTLSServer.Create(aBehavior,aExtendedMasterSecret);
   try
    Client:=TRNLDTLS12Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,
                                    Verification);
@@ -6125,7 +6125,7 @@ var Watchdog:TRNLTestWatchdog;
  // nothing to say - a peer which is told nothing keeps retransmitting for the better part of a
  // minute, and a peer which sent the alert itself must not be answered with another one.
  procedure Expect(const aWhat:TRNLRawByteString;
-                  const aBehaviour:TRNLTestDTLSServerBehaviour;
+                  const aBehavior:TRNLTestDTLSServerBehavior;
                   const aWanted:TRNLDTLS12ClientFailure;
                   const aWantedAlert:TRNLUInt8;
                   const aExpectedElapsed:TRNLUInt64=0);
@@ -6133,7 +6133,7 @@ var Watchdog:TRNLTestWatchdog;
      Server:TRNLTestDTLSServer;
      Elapsed:TRNLUInt64;
  begin
-  Server:=TRNLTestDTLSServer.Create(aBehaviour,false);
+  Server:=TRNLTestDTLSServer.Create(aBehavior,false);
   try
    Client:=TRNLDTLS12Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,
                                    Verification);
@@ -6328,13 +6328,13 @@ var Watchdog:TRNLTestWatchdog;
  end;
 
  procedure Expect(const aWhat:TRNLRawByteString;
-                  const aBehaviour:TRNLTestDTLS13ServerBehaviour;
+                  const aBehavior:TRNLTestDTLS13ServerBehavior;
                   const aExpectedElapsed:TRNLUInt64);
  var Client:TRNLDTLS13Client;
      Server:TRNLTestDTLS13Server;
      Elapsed:TRNLUInt64;
  begin
-  Server:=TRNLTestDTLS13Server.Create(aBehaviour);
+  Server:=TRNLTestDTLS13Server.Create(aBehavior);
   try
    Client:=TRNLDTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,
                                    Verification);
@@ -6449,14 +6449,14 @@ var Watchdog:TRNLTestWatchdog;
  end;
 
  procedure Expect(const aWhat:TRNLRawByteString;
-                  const aBehaviour:TRNLTestDTLS13ServerBehaviour;
+                  const aBehavior:TRNLTestDTLS13ServerBehavior;
                   const aWanted:TRNLDTLS12ClientFailure;
                   const aExpectedElapsed:TRNLUInt64=0);
  var Client:TRNLDTLS13Client;
      Server:TRNLTestDTLS13Server;
      Elapsed:TRNLUInt64;
  begin
-  Server:=TRNLTestDTLS13Server.Create(aBehaviour);
+  Server:=TRNLTestDTLS13Server.Create(aBehavior);
   try
    Client:=TRNLDTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,
                                    Verification);
@@ -6560,9 +6560,9 @@ begin
  result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLDTLS12ClientFailure),Ord(aFailure)));
 end;
 
-function TLS13BehaviourName(const aBehaviour:TRNLTestTLS13ServerBehaviour):TRNLRawByteString;
+function TLS13BehaviorName(const aBehavior:TRNLTestTLS13ServerBehavior):TRNLRawByteString;
 begin
- result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLTestTLS13ServerBehaviour),Ord(aBehaviour)));
+ result:=TRNLRawByteString(GetEnumName(TypeInfo(TRNLTestTLS13ServerBehavior),Ord(aBehavior)));
 end;
 
 // Moves bytes both ways until neither side has anything left, aChunkSize at a time. A chunk of one
@@ -6620,15 +6620,15 @@ var Watchdog:TRNLTestWatchdog;
     RandomGenerator:TRNLRandomGenerator;
     Verification:TRNLDTLSVerification;
 
- procedure Run(const aBehaviour:TRNLTestTLS13ServerBehaviour;const aChunkSize:TRNLSizeInt;
+ procedure Run(const aBehavior:TRNLTestTLS13ServerBehavior;const aChunkSize:TRNLSizeInt;
                const aCipherSuite:TRNLUInt16);
  var Client:TRNLTLS13Client;
      Server:TRNLTestTLS13Server;
      Name:TRNLRawByteString;
      Data:TRNLRawByteString;
  begin
-  Name:=TLS13BehaviourName(aBehaviour)+' in pieces of '+TRNLRawByteString(IntToStr(aChunkSize));
-  Server:=TRNLTestTLS13Server.Create(aBehaviour,RandomGenerator);
+  Name:=TLS13BehaviorName(aBehavior)+' in pieces of '+TRNLRawByteString(IntToStr(aChunkSize));
+  Server:=TRNLTestTLS13Server.Create(aBehavior,RandomGenerator);
   Client:=TRNLTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification,
                                  RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED);
   try
@@ -6648,7 +6648,7 @@ var Watchdog:TRNLTestWatchdog;
    CheckEqualsRawByteString(Client.Protocol,RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED,
                             Name+': and the protocol the one ALPN settled on');
 
-   case aBehaviour of
+   case aBehavior of
     RNL_TEST_TLS13_SERVER_HELLO_RETRY_WITH_COOKIE:begin
      Check((Server.CountClientHellos=2) and Server.ClientHelloHadCookie,
            Name+': the retry has to have been answered with a second ClientHello carrying the cookie');
@@ -6668,7 +6668,7 @@ var Watchdog:TRNLTestWatchdog;
    TLS13Exchange(Client,Server,aChunkSize);
    CheckEqualsRawByteString(Server.TakeReceived,Data,Name+': application data has to reach the server');
 
-   if aBehaviour=RNL_TEST_TLS13_SERVER_TICKET_AND_KEY_UPDATE then begin
+   if aBehavior=RNL_TEST_TLS13_SERVER_TICKET_AND_KEY_UPDATE then begin
     Check((Client.KeyUpdatesReceived=1) and Server.ClientAnsweredKeyUpdate,
           Name+': the KeyUpdate has to have been taken, and answered because it asked to be');
     Data:='and after the update, '+Name;
@@ -6733,15 +6733,15 @@ var Watchdog:TRNLTestWatchdog;
     RandomGenerator:TRNLRandomGenerator;
     Verification:TRNLDTLSVerification;
 
- procedure Expect(const aBehaviour:TRNLTestTLS13ServerBehaviour;
+ procedure Expect(const aBehavior:TRNLTestTLS13ServerBehavior;
                   const aFailure:TRNLDTLS12ClientFailure;
                   const aAlert:TRNLUInt8);
  var Client:TRNLTLS13Client;
      Server:TRNLTestTLS13Server;
      Name:TRNLRawByteString;
  begin
-  Name:=TLS13BehaviourName(aBehaviour);
-  Server:=TRNLTestTLS13Server.Create(aBehaviour,RandomGenerator);
+  Name:=TLS13BehaviorName(aBehavior);
+  Server:=TRNLTestTLS13Server.Create(aBehavior,RandomGenerator);
   Client:=TRNLTLS13Client.Create(RandomGenerator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification,
                                  RNL_TEST_TLS13_SERVER_PROTOCOL_OFFERED);
   try
@@ -6849,14 +6849,14 @@ var Watchdog:TRNLTestWatchdog;
  end;
 
  procedure Expect(const aWhat:TRNLRawByteString;
-                  const aBehaviour:TRNLTestDTLSServerBehaviour;
+                  const aBehavior:TRNLTestDTLSServerBehavior;
                   const aVerification:TRNLDTLSVerification;
                   const aWanted:boolean;
                   const aWantedVerdict:TRNLX509Verdict);
  var Client:TRNLDTLS12Client;
      Server:TRNLTestDTLSServer;
  begin
-  Server:=TRNLTestDTLSServer.Create(aBehaviour,false);
+  Server:=TRNLTestDTLSServer.Create(aBehavior,false);
   try
    // The name given here is what goes out in server_name and is deliberately one nothing checks
    // against: in fingerprint mode the peer is decided by its bytes and not by what it is called
@@ -7025,7 +7025,7 @@ var Watchdog:TRNLTestWatchdog;
  end;
 
  procedure Expect12(const aWhat:TRNLRawByteString;
-                    const aBehaviour:TRNLTestDTLSServerBehaviour;
+                    const aBehavior:TRNLTestDTLSServerBehavior;
                     const aVerification:TRNLDTLSVerification;
                     const aWanted:boolean;
                     const aWantedVerdict:TRNLX509Verdict;
@@ -7033,7 +7033,7 @@ var Watchdog:TRNLTestWatchdog;
  var Client:TRNLDTLS12Client;
      Server:TRNLTestDTLSServer;
  begin
-  Server:=TRNLTestDTLSServer.Create(aBehaviour,false);
+  Server:=TRNLTestDTLSServer.Create(aBehavior,false);
   try
    Client:=TRNLDTLS12Client.Create(RandomGenerator,'whatever.example',aVerification);
    try
@@ -7060,7 +7060,7 @@ var Watchdog:TRNLTestWatchdog;
  end;
 
  procedure Expect13(const aWhat:TRNLRawByteString;
-                    const aBehaviour:TRNLTestDTLS13ServerBehaviour;
+                    const aBehavior:TRNLTestDTLS13ServerBehavior;
                     const aVerification:TRNLDTLSVerification;
                     const aWanted:boolean;
                     const aWantedVerdict:TRNLX509Verdict;
@@ -7068,7 +7068,7 @@ var Watchdog:TRNLTestWatchdog;
  var Client:TRNLDTLS13Client;
      Server:TRNLTestDTLS13Server;
  begin
-  Server:=TRNLTestDTLS13Server.Create(aBehaviour);
+  Server:=TRNLTestDTLS13Server.Create(aBehavior);
   try
    Client:=TRNLDTLS13Client.Create(RandomGenerator,'whatever.example',aVerification);
    try
@@ -7771,7 +7771,7 @@ end;
 // The per address flooding limit keys on the host address a request arrived from. Behind a relay
 // that address is the same for every client of it, so they all share one bucket - and two things go
 // wrong at once: a single connection spammer locks out every other client of that relay, and the
-// defence can no longer tell an attacker from a neighbour.
+// defence can no longer tell an attacker from a neighbor.
 //
 // There is no honest way to tell them apart, and pretending otherwise would be worse: the salt in
 // the request is attacker controlled, so keying on it would make the limit bypassable altogether.
@@ -8563,7 +8563,7 @@ end;
 // server ends up seeing the client at is the one the relay handed out, not the one the client is
 // bound to. Nothing gets there directly.
 //
-// Four servers, four behaviours. The correct one carries a connection; the one with the stale nonce
+// Four servers, four behaviors. The correct one carries a connection; the one with the stale nonce
 // carries it too, after the retry; the one wanting SHA-256 carries it with the newer integrity
 // method; and the one refusing to allocate has to leave the client with a working socket and no
 // relay rather than with a broken one.
@@ -8580,7 +8580,7 @@ const TURN_HOST='203.0.113.5';
       MESSAGE_COUNT=4;
 var Watchdog:TRNLTestWatchdog;
 
- procedure RunAgainst(const aBehaviour:TRNLTestTURNServerBehaviour;
+ procedure RunAgainst(const aBehavior:TRNLTestTURNServerBehavior;
                       const aWhat:TRNLRawByteString;
                       const aExpectRelay:boolean;
                       const aFamilyPolicy:TRNLTURNAddressFamilyPolicy=RNL_TURN_ADDRESS_FAMILY_POLICY_FROM_SOCKET;
@@ -8673,7 +8673,7 @@ var Watchdog:TRNLTestWatchdog;
     TURNAddress:=AddressOf(TURN_HOST,TURN_PORT);
     RelayedHost:=AddressOf(RELAYED_HOST,0).Host;
 
-    TURNServer:=TRNLTestTURNServer.Create(Instance,VirtualNetwork,TURN_PORT,aBehaviour,
+    TURNServer:=TRNLTestTURNServer.Create(Instance,VirtualNetwork,TURN_PORT,aBehavior,
                                           TURNAddress.Host,RelayedHost,
                                           TURN_USERNAME,TURN_PASSWORD);
     try
@@ -8842,7 +8842,7 @@ var Watchdog:TRNLTestWatchdog;
          CheckAtLeastInt64(TURNNetwork.TotalChannelDataReceived,1,
                            aWhat+': in both directions');
 
-         if aBehaviour=RNL_TEST_TURN_SERVER_STALE_NONCE_ONCE then begin
+         if aBehavior=RNL_TEST_TURN_SERVER_STALE_NONCE_ONCE then begin
           CheckAtLeastInt64(TURNNetwork.TotalStaleNonces,1,
                             aWhat+': the stale nonce has to have been dealt with rather than fatal');
          end;
@@ -10563,7 +10563,7 @@ begin
         exit;
        end;
 
-       // The same inside socket to a second peer, which is where the mapping behaviour parts ways
+       // The same inside socket to a second peer, which is where the mapping behavior parts ways
        Deliver(InsideSocket,PeerB,SocketB,SeenSource);
        Check(NAT.ExternalAddressOf(Inside,PeerB,ExternalForB),
              EXPECTATIONS[Index].Name+': and one for the second peer as well');
@@ -10651,19 +10651,19 @@ const FIRST_PORT=18400;
       REPORTED_PORT=51234;
 type TExpectation=record
       Name:TRNLRawByteString;
-      Behaviour:TRNLTestSTUNServerBehaviour;
+      Behavior:TRNLTestSTUNServerBehavior;
       Succeeds:boolean;
      end;
 const EXPECTATIONS:array[0..8] of TExpectation=
-       ((Name:'a correct answer';                 Behaviour:RNL_TEST_STUN_SERVER_CORRECT;                          Succeeds:true),
-        (Name:'only a plain mapped address';      Behaviour:RNL_TEST_STUN_SERVER_PLAIN_MAPPED_ADDRESS_ONLY;        Succeeds:true),
-        (Name:'an unknown attribute in front';    Behaviour:RNL_TEST_STUN_SERVER_UNKNOWN_ATTRIBUTE_FIRST;          Succeeds:true),
-        (Name:'no answer at all';                 Behaviour:RNL_TEST_STUN_SERVER_SILENT;                           Succeeds:false),
-        (Name:'a foreign transaction id';         Behaviour:RNL_TEST_STUN_SERVER_WRONG_TRANSACTION_ID;             Succeeds:false),
-        (Name:'a wrong fingerprint';              Behaviour:RNL_TEST_STUN_SERVER_WRONG_FINGERPRINT;                Succeeds:false),
-        (Name:'a truncated attribute';            Behaviour:RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE;              Succeeds:false),
-        (Name:'a length beyond the datagram';     Behaviour:RNL_TEST_STUN_SERVER_ATTRIBUTE_LENGTH_BEYOND_DATAGRAM; Succeeds:false),
-        (Name:'an unaligned message length';      Behaviour:RNL_TEST_STUN_SERVER_UNALIGNED_MESSAGE_LENGTH;         Succeeds:false));
+       ((Name:'a correct answer';                 Behavior:RNL_TEST_STUN_SERVER_CORRECT;                          Succeeds:true),
+        (Name:'only a plain mapped address';      Behavior:RNL_TEST_STUN_SERVER_PLAIN_MAPPED_ADDRESS_ONLY;        Succeeds:true),
+        (Name:'an unknown attribute in front';    Behavior:RNL_TEST_STUN_SERVER_UNKNOWN_ATTRIBUTE_FIRST;          Succeeds:true),
+        (Name:'no answer at all';                 Behavior:RNL_TEST_STUN_SERVER_SILENT;                           Succeeds:false),
+        (Name:'a foreign transaction id';         Behavior:RNL_TEST_STUN_SERVER_WRONG_TRANSACTION_ID;             Succeeds:false),
+        (Name:'a wrong fingerprint';              Behavior:RNL_TEST_STUN_SERVER_WRONG_FINGERPRINT;                Succeeds:false),
+        (Name:'a truncated attribute';            Behavior:RNL_TEST_STUN_SERVER_TRUNCATED_ATTRIBUTE;              Succeeds:false),
+        (Name:'a length beyond the datagram';     Behavior:RNL_TEST_STUN_SERVER_ATTRIBUTE_LENGTH_BEYOND_DATAGRAM; Succeeds:false),
+        (Name:'an unaligned message length';      Behavior:RNL_TEST_STUN_SERVER_UNALIGNED_MESSAGE_LENGTH;         Succeeds:false));
 var Instance:TRNLInstance;
     Network:TRNLVirtualNetwork;
     Server:TRNLTestSTUNServer;
@@ -10691,7 +10691,7 @@ begin
      Server:=TRNLTestSTUNServer.Create(Instance,
                                        Network,
                                        FIRST_PORT+Index,
-                                       EXPECTATIONS[Index].Behaviour,
+                                       EXPECTATIONS[Index].Behavior,
                                        ReportedAddress);
      try
 
@@ -11094,7 +11094,7 @@ begin
        TRNLRawByteString(BoolToStr(Connected,true))+
        ', bound '+TRNLRawByteString(BoolToStr(Bound,true)));
 
-  // Held down on purpose. This is not the behaviour anybody wants, it is the price of speaking two
+  // Held down on purpose. This is not the behavior anybody wants, it is the price of speaking two
   // versions at once, and it cannot be fixed from inside that mode: the fallback has no transcript
   // to bind the version field to. The test exists so that it stays a known property rather than
   // turning into a surprise.
@@ -11304,7 +11304,7 @@ begin
 
 end;
 
-procedure TestBandwidthRateLimiterHonoursItsPeriodLength;
+procedure TestBandwidthRateLimiterHonorsItsPeriodLength;
 const MAXIMUM_PER_PERIOD=100000;
       PERIOD_LENGTH=1000;
       CHUNK=1000;
@@ -11313,7 +11313,7 @@ var RateLimiter:TRNLBandwidthRateLimiter;
     Time:TRNLTime;
 begin
 
- TestBegin('the bandwidth rate limiter honours its period length');
+ TestBegin('the bandwidth rate limiter honors its period length');
  try
 
   // The maximum per period and the length of a period must differ here. They are two entirely
@@ -13084,7 +13084,7 @@ begin
  TestDTLSRawPublicKeyStandsInForACertificate;
 
  // Pure configuration invariants first, they are instant and their failure explains a lot of
- // what the behavioural tests below would otherwise report in a much noisier way
+ // what the behavioral tests below would otherwise report in a much noisier way
  TestRetransmissionTimeoutConfigurationIsConsistent;
  TestHostBringsUpTheExpectedSockets;
 
@@ -13109,11 +13109,11 @@ begin
  TestHolePunchingOpensTheWayForAnIncomingConnection;
  TestCandidateFanOutStaysBoundedForALongCandidateList;
  TestOneSocketPerInterfaceIsPairedWithEveryCandidate;
- TestNATMappingBehaviourIsDetectedForEveryNATKind;
+ TestNATMappingBehaviorIsDetectedForEveryNATKind;
  TestSimultaneousConnectResolvesToOneConnection;
 
  // The rate limiters, on their own before anything drives them over a network
- TestBandwidthRateLimiterHonoursItsPeriodLength;
+ TestBandwidthRateLimiterHonorsItsPeriodLength;
  TestConnectionRequestBudgetSurvivesAHashCollision;
 
  // Test tooling correctness, everything which follows relies on it
@@ -13134,9 +13134,9 @@ begin
  TestOversizedDatagramsDoNotTerminateHost;
  TestRealSocketReceiveErrorClassification;
  TestRealSocketReportsItsBoundAddress;
- TestAddressResolutionHonoursTheAskedFamily;
+ TestAddressResolutionHonorsTheAskedFamily;
 
- // Retransmission behaviour
+ // Retransmission behavior
  TestSingleLostReliablePacketIsRecoveredQuickly;
  TestReliableTransferUnderPacketLossIsTimely;
 
@@ -13175,7 +13175,7 @@ begin
  TestOversizedReliableMessageDoesNotStallTheChannel;
  TestKeepAliveSurvivesOutstandingReliableBlockPackets;
 
- // Container behaviour
+ // Container behavior
  TestQueueGrowthIsNotQuadratic;
 
  // Peer capacity and connection flooding protection
