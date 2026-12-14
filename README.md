@@ -158,6 +158,13 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
        - UDP, TCP or DTLS as the transport to the relay. TCP is there for the network which lets no
          UDP out at all, which is exactly the case a relay exists for; DTLS for the one which lets
          datagrams out but wants to read them on the way, and for the relay one does not run oneself
+   - [DTLS 1.2 and 1.3 server over UDP](#serving-dtls) in Pascal
+       - A stateless cookie check binds the ClientHello to its source address and port before
+         the listener allocates a connection, performs key exchange or sends a certificate
+       - Shared ECDSA credentials with the HTTPS server, ChaCha20-Poly1305, P-256 key exchange
+         with Extended Master Secret for 1.2, X25519 or P-256 for 1.3
+       - Fragmented certificate flights, retransmission timers, selective acknowledgments for
+         1.3, per-epoch replay protection and a [UDP echo example](examples/dtlsserver/dtlsserver.dpr)
    - DTLS client (RFC 6347 for 1.2, RFC 9147 for 1.3), written for the relay transport above and
      owning no socket and no clock of its own, so that a handshake can be driven a datagram at a
      time in a test with the clock held still
@@ -268,11 +275,52 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
      nothing but a stream on port 443. The TLS 1.3 client exists now and the TURN client already
      speaks TCP, so what is missing is putting the one under the other the way DTLS is put under
      it. With 1.3 only, a relay which offers nothing newer than TLS 1.2 stays out of reach
-   - The server side of DTLS. What is there is the client, which is what a TURN transport needs.
-     A server would have to choose suites rather than offer one, hold a certificate and a private
-     key, and answer a cookie exchange - and RNL has no use for it until something wants to be
-     talked to over DTLS rather than to talk over it
    - TODO
+
+# Serving DTLS
+
+The [DTLS example](examples/dtlsserver/dtlsserver.dpr) binds to IPv4 loopback, echoes one
+authenticated datagram and closes the association. It serves one peer at a time. For a test with
+temporary certificates and OpenSSL clients, run `bash src/tests/dtls.sh` from the repository root.
+
+```sh
+cd examples/dtlsserver
+fpc -Mdelphi -O2 -Fu../../src -FU. dtlsserver.dpr
+./dtlsserver fullchain.pem key.pem 4444
+```
+
+In another terminal, with a certificate for `localhost` and your CA in `root.pem`, try
+
+```sh
+printf 'hello\n' | openssl s_client -dtls1_2 -quiet -ign_eof -connect 127.0.0.1:4444 \
+    -servername localhost -CAfile root.pem -verify_hostname localhost -verify_return_error \
+    -cipher ECDHE-ECDSA-CHACHA20-POLY1305
+```
+
+## Integrating a UDP service
+
+Create one `TRNLDTLSListener.Create(Generator,Credentials)` per worker. The generator and
+[`TRNLTLS13ServerCredentials`](#integrating-an-http-handler) must outlive the listener.
+Pass `false` as the third argument to allow only DTLS 1.3. The application owns the socket,
+the monotonic millisecond clock and the table of connections keyed by remote address and port.
+
+1. For an unknown peer, call `Listener.Accept(Peer,Packet,Size,Now,Reply,ReplySize,SizeOf(Reply))`.
+   Send a nonempty reply back to that peer. A nil return means there is no connection to store.
+   The initial challenge is a HelloVerifyRequest for 1.2 or a HelloRetryRequest for 1.3.
+2. Store the returned `TRNLDTLSServer` and drain `PopOutgoingDatagram` immediately. Route subsequent
+   packets to `Server.ProcessDatagram(Peer,Packet,Size,Now)`. Call `Server.Update(Now)` regularly
+   even during silence. Drain outgoing datagrams after every operation, preserving packet boundaries.
+3. Use `PopApplicationData` and `Send` for plaintext. Each send accepts up to
+   `TRNLDTLSServer.MaximumApplicationSize` bytes. Application traffic starts after client Finished.
+   The network can still lose or reorder datagrams.
+4. Bound the number and idle lifetime of associations. Call `Close` for local shutdown, drain the
+   remaining packets and free closed or failed connections.
+
+Both ClientHellos must each fit one unfragmented handshake record. DTLS 1.3 needs an initial
+X25519 or P-256 share. The server supports one X.509 identity and a full handshake per association.
+Client certificates, session resumption, early data, connection IDs and key updates are unsupported.
+DTLS 1.3 peers built with older RNL versions need updating together because the key schedule now
+uses the [RFC 9147 datagram label prefix](https://www.rfc-editor.org/rfc/rfc9147.html#section-5.9).
 
 # Serving HTTPS
 

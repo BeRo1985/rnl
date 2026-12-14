@@ -1989,12 +1989,8 @@ type PRNLVersion=^TRNLVersion;
      PRNLTLS13HKDFLabel=^TRNLTLS13HKDFLabel;
      TRNLTLS13HKDFLabel=array[0..((2+1+255)+(1+255))-1] of TRNLUInt8;
 
-     // RFC 8446 section 7.1, the two operations the TLS 1.3 key schedule is written in terms of, and
-     // which RFC 9147 section 5.9 takes over for DTLS 1.3 without changing a byte, label prefix
-     // included. They are thin, and they are here rather than inlined at their call sites for one
-     // reason: HkdfLabel is a wire format. Everything which has to agree with a counter side that was
-     // not built here goes wrong in the same way, by two ends agreeing with each other and with
-     // nobody else, and a shape which exists once can be pinned against a published vector once.
+     // RFC 8446 section 7.1 and RFC 9147 section 5.9 use the same HkdfLabel layout.
+     // Distinct six-byte prefixes separate stream and datagram traffic secrets.
      PRNLTLS13KeySchedule=^TRNLTLS13KeySchedule;
      TRNLTLS13KeySchedule=record
       public
@@ -2004,6 +2000,16 @@ type PRNLVersion=^TRNLVersion;
               (
                TRNLUInt8(Ord('t')),TRNLUInt8(Ord('l')),TRNLUInt8(Ord('s')),
                TRNLUInt8(Ord('1')),TRNLUInt8(Ord('3')),TRNLUInt8(Ord(' '))
+              );
+             // RFC 9147 section 5.9 separates the datagram and stream key schedules.
+             DatagramPrefix:array[0..SizeOf(LabelPrefix)-1] of TRNLUInt8=
+              (
+               $64,
+               $74,
+               $6c,
+               $73,
+               $31,
+               $33
               );
              MinimumLabelSize=7;
              MaximumLabelSize=255;
@@ -2016,14 +2022,16 @@ type PRNLVersion=^TRNLVersion;
                                   out aOutput;const aOutputSize:TRNLSizeUInt;
                                   const aSecret;const aSecretSize:TRNLSizeUInt;
                                   const aLabel:TRNLRawByteString;
-                                  const aContext;const aContextSize:TRNLSizeUInt):boolean; static;
+                                  const aContext;const aContextSize:TRNLSizeUInt;
+                                  const aDatagram:boolean=false):boolean; static;
        // Derive-Secret(Secret, Label, Messages), where the caller has already hashed the messages.
        // aSecret receives aDescriptor.HashSize bytes.
        class function DeriveSecret(const aDescriptor:TRNLHashDescriptor;
                                    out aSecret;
                                    const aParentSecret;const aParentSecretSize:TRNLSizeUInt;
                                    const aLabel:TRNLRawByteString;
-                                   const aTranscriptHash;const aTranscriptHashSize:TRNLSizeUInt):boolean; static;
+                                   const aTranscriptHash;const aTranscriptHashSize:TRNLSizeUInt;
+                                   const aDatagram:boolean=false):boolean; static;
        class procedure SelfTest; static;
      end;
 
@@ -3667,6 +3675,7 @@ type PRNLVersion=^TRNLVersion;
        ClientApplicationTrafficSecret:array[0..MaximumSecretSize-1] of TRNLUInt8;
        ServerApplicationTrafficSecret:array[0..MaximumSecretSize-1] of TRNLUInt8;
       private
+       fDatagram:boolean;
        // Derive-Secret(secret, "derived", ""), which is the rung between every two extracts. The
        // empty string is hashed, not passed as nothing: Derive-Secret takes a transcript hash, and
        // the hash of no messages is a hash and not an absence.
@@ -3674,7 +3683,7 @@ type PRNLVersion=^TRNLVersion;
                             const aSecret;const aSecretSize:TRNLSizeUInt):boolean;
       public
        // The early secret, which without a pre shared key is a constant of the whole protocol
-       function Initialize(const aDescriptor:TRNLHashDescriptor):boolean;
+       function Initialize(const aDescriptor:TRNLHashDescriptor;const aDatagram:boolean=false):boolean;
        // Handshake Secret = Extract(Derive-Secret(Early, "derived", ""), shared secret)
        function DeriveHandshakeSecret(const aSharedSecret;
                                       const aSharedSecretSize:TRNLSizeUInt):boolean;
@@ -3699,12 +3708,14 @@ type PRNLVersion=^TRNLVersion;
        class function DeriveFinishedKey(const aDescriptor:TRNLHashDescriptor;
                                         out aFinishedKey;
                                         const aTrafficSecret;
-                                        const aTrafficSecretSize:TRNLSizeUInt):boolean; static;
+                                        const aTrafficSecretSize:TRNLSizeUInt;
+                                        const aDatagram:boolean=false):boolean; static;
        class function ComputeVerifyData(const aDescriptor:TRNLHashDescriptor;
                                         out aVerifyData;
                                         const aTrafficSecret;const aTrafficSecretSize:TRNLSizeUInt;
                                         const aTranscriptHash;
-                                        const aTranscriptHashSize:TRNLSizeUInt):boolean; static;
+                                        const aTranscriptHashSize:TRNLSizeUInt;
+                                        const aDatagram:boolean=false):boolean; static;
        procedure Clear;
        class procedure SelfTest; static;
      end;
@@ -3949,11 +3960,15 @@ type PRNLVersion=^TRNLVersion;
              // the whole message still fits one datagram
              MaximumRecordNumbers=64;
       public
-       type PRecordNumbers=^TRecordNumbers;
-            TRecordNumbers=array[0..MaximumRecordNumbers-1] of record
+       type // An ACK identifies both the epoch and the full record number.
+            PRecordNumber=^TRecordNumber;
+            TRecordNumber=record
              Epoch:TRNLUInt64;
              SequenceNumber:TRNLUInt64;
             end;
+            // The wire vector has a bounded number of entries.
+            PRecordNumbers=^TRecordNumbers;
+            TRecordNumbers=array[0..MaximumRecordNumbers-1] of TRecordNumber;
       public
        Numbers:TRecordNumbers;
        Count:TRNLSizeInt;
@@ -3987,8 +4002,7 @@ type PRNLVersion=^TRNLVersion;
      //
      // What is different from 1.2, and it is most of the protocol:
      //
-     //   * one round trip instead of two, and no cookie exchange at all - both key shares go out
-     //     in the first ClientHello, which leaves a HelloRetryRequest nothing to ask for
+     //   * both shares go out in the first ClientHello. A cookie may require one retry.
      //   * everything from EncryptedExtensions onwards is already encrypted, so the handshake is
      //     read through the record layer of an epoch whose keys were derived halfway through it
      //   * epochs are numbered: 0 in the clear, 2 for the handshake, 3 for application data. One
@@ -4083,6 +4097,7 @@ type PRNLVersion=^TRNLVersion;
        fFlightEntries:array[0..MaximumFlightEntries-1] of TRNLDTLS13ClientFlightEntry;
        fCountFlightEntries:TRNLSizeInt;
        fFlightPending:boolean;
+       fFirstFinishedNumber:TRNLUInt64;
        fRetransmissionTimeout:TRNLUInt64;
        fRetransmitAt:TRNLTime;
        fCountRetransmissions:TRNLSizeInt;
@@ -4111,7 +4126,7 @@ type PRNLVersion=^TRNLVersion;
                                        const aBody;const aBodySize:TRNLSizeInt;
                                        const aEpoch:TRNLUInt64):boolean;
        function TransmitFlight(const aNow:TRNLTime):boolean;
-       function BuildClientHello(const aNow:TRNLTime):boolean;
+       function BuildClientHello(const aNow:TRNLTime;const aCookie;const aCookieSize:TRNLSizeInt):boolean;
        function DeriveHandshakeKeys:boolean;
        function BuildClientFinished(const aNow:TRNLTime):boolean;
        procedure SendPendingACK;
@@ -4119,8 +4134,8 @@ type PRNLVersion=^TRNLVersion;
                               const aContent;const aContentSize:TRNLSizeInt;
                               const aEpoch,aSequenceNumber:TRNLUInt64;
                               const aNow:TRNLTime);
-       procedure HandleHandshakeFragments(const aContent;const aContentSize:TRNLSizeInt;
-                                          const aNow:TRNLTime);
+       function HandleHandshakeFragments(const aContent;const aContentSize:TRNLSizeInt;
+                                         const aEpoch:TRNLUInt64;const aNow:TRNLTime):boolean;
        procedure HandleMessage(const aNow:TRNLTime);
        procedure DeferFragment(const aData;const aDataSize:TRNLSizeInt);
        procedure ReplayDeferredFragments(const aNow:TRNLTime);
@@ -4570,7 +4585,7 @@ type PRNLVersion=^TRNLVersion;
      // immutable after construction and may be shared by all connections of a listener.
      TRNLTLS13ServerCredentials=class
       private
-       fCertificate:TRNLUInt8DynamicArray;
+       fCertificate,fCertificate12:TRNLUInt8DynamicArray;
        fCurve:TRNLECCurve;
        fPrivateKey:TRNLECFieldElement;
        fSignatureScheme:TRNLUInt16;
@@ -5046,6 +5061,116 @@ type PRNLVersion=^TRNLVersion;
        function SetSIN(const aSIN:TRNLPointer;const aFamily:TRNLAddressFamily):boolean;
        function ToString:TRNLString;
        function Equals(const aWith:TRNLAddress):boolean;
+     end;
+
+     // Only authenticated client Finished opens the application queues.
+     {$scopedenums on}
+     TRNLDTLSServerState=(AwaitingKeyExchange,AwaitingChangeCipherSpec,AwaitingFinished,Established,Closed,Failed);
+     {$scopedenums off}
+
+     // One association, created by TRNLDTLSListener after address validation. All times are milliseconds.
+     TRNLDTLSServer=class
+      public
+       const // The same conservative packet budget as the two clients.
+             MaximumDatagramSize=1200;
+             MaximumApplicationSize=MaximumDatagramSize-TRNLDTLS12Record.HeaderSize-TRNLDTLS12Record.TagSize;
+      private
+       const // One maximum certificate chain and its accompanying messages fit in the queue.
+             MaximumQueuedDatagrams=48;
+             MaximumRetries=6;
+             MaximumFragmentSize=MaximumApplicationSize-TRNLDTLS12Handshake.HeaderSize;
+             EpochLegacy=1;
+             EpochHandshake=2;
+             EpochApplication=3;
+       type // Each occupied slot holds one datagram. The other slots own no storage.
+            TItems=array[0..MaximumQueuedDatagrams-1] of TRNLUInt8DynamicArray;
+            // A bounded FIFO of complete packets.
+            TQueue=record
+             Items:TItems;
+             Head,Count:TRNLSizeInt;
+             function Push(const aData;const aSize:TRNLSizeInt):boolean;
+             function Pop(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+            end;
+            // A delayed ACK can refer to any earlier transmission of the same fragment.
+            TNumbers=array[0..MaximumRetries] of TRNLUInt64;
+            // Retransmission protects the same fragment under a new record number.
+            TFragment=record
+             Data:TRNLUInt8DynamicArray;
+             Epoch:TRNLUInt16;
+             ContentType:TRNLUInt8;
+             Numbers:TNumbers;
+             Count:TRNLSizeInt;
+             Acknowledged:boolean;
+            end;
+            PFragment=^TFragment;
+            // A flight spans the clear and protected epochs.
+            TFlight=array[0..MaximumQueuedDatagrams-1] of TFragment;
+            // Each write epoch has an independent record sequence.
+            TSendNumbers=array[0..EpochApplication] of TRNLUInt64;
+            // Read windows only exist for protected epochs.
+            TWindows=array[EpochLegacy..EpochApplication] of TRNLDTLSReplayWindow;
+      private
+       fPeer:TRNLAddress;
+       fState:TRNLDTLSServerState;
+       fVersion,fSendMessageSequence:TRNLUInt16;
+       fServerName:TRNLRawByteString;
+       fOutgoing,fIncoming:TQueue;
+       fFlight:TFlight;
+       fFlightCount,fRetries:TRNLSizeInt;
+       fRetryAt:TRNLTime;
+       fSendNumbers:TSendNumbers;
+       fWindows:TWindows;
+       fReassembler:TRNLDTLS12Reassembler;
+       fClientRandom,fServerRandom:TRNLTLS13Random;
+       fPrivateKey:TRNLTLS13Scalar;
+       fTranscript12:TRNLDTLS12Transcript;
+       fSchedule12:TRNLDTLS12KeySchedule;
+       fRead12,fWrite12:TRNLDTLS12TrafficKeys;
+       fTranscript13:TRNLDTLS13Transcript;
+       fReadHandshake,fWriteHandshake,fRead13,fWrite13:TRNLDTLSTrafficKeys;
+       fExpectedFinished:TRNLSHA256Hash;
+       function ApplicationEpoch:TRNLUInt16;
+       function QueueRecord(const aEpoch:TRNLUInt16;const aType:TRNLUInt8;
+                            const aData;const aSize:TRNLSizeInt):boolean;
+       procedure ClearFlight;
+       function AddMessage(const aEpoch:TRNLUInt16;const aType:TRNLUInt8;
+                           const aBody;const aSize:TRNLSizeInt):boolean;
+       function Transmit(const aNow:TRNLTime):boolean;
+       procedure HandleACK(const aContent;const aSize:TRNLSizeInt);
+       function HandleKeyExchange(const aBody;const aSize:TRNLSizeInt):boolean;
+       function Finish(const aNumber:TRNLUInt64;const aNow:TRNLTime):boolean;
+       procedure HandleHandshake(const aEpoch:TRNLUInt16;const aNumber:TRNLUInt64;
+                                 const aData;const aSize:TRNLSizeInt;const aNow:TRNLTime);
+      public
+       constructor Create; reintroduce;
+       destructor Destroy; override;
+       // Datagrams from a different source are discarded even if routed to this connection.
+       procedure ProcessDatagram(const aPeer:TRNLAddress;const aData;const aSize:TRNLSizeInt;const aNow:TRNLTime);
+       procedure Update(const aNow:TRNLTime);
+       function Send(const aData;const aSize:TRNLSizeInt):boolean;
+       function PopOutgoingDatagram(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+       function PopApplicationData(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+       procedure Close;
+       property Peer:TRNLAddress read fPeer;
+       property Version:TRNLUInt16 read fVersion;
+       property ServerName:TRNLRawByteString read fServerName;
+       property State:TRNLDTLSServerState read fState;
+     end;
+
+     // The listener borrows the generator and credentials. Only the cookie key is listener-specific.
+     TRNLDTLSListener=class
+      private
+       fGenerator:TRNLRandomGenerator;
+       fCredentials:TRNLTLS13ServerCredentials;
+       fCookieKey:TRNLKey;
+       fAllowDTLS12:boolean;
+      public
+       constructor Create(const aGenerator:TRNLRandomGenerator;const aCredentials:TRNLTLS13ServerCredentials;
+                          const aAllowDTLS12:boolean=true); reintroduce;
+       destructor Destroy; override;
+       // A nonempty reply is sent to aPeer. A returned connection belongs to the caller.
+       function Accept(const aPeer:TRNLAddress;const aData;const aSize:TRNLSizeInt;const aNow:TRNLTime;
+                       out aReply;out aReplySize:TRNLSizeInt;const aCapacity:TRNLSizeInt):TRNLDTLSServer;
      end;
 
      PRNLSocketWaitCondition=^TRNLSocketWaitCondition;
@@ -14255,7 +14380,8 @@ class function TRNLTLS13KeySchedule.ExpandLabel(const aDescriptor:TRNLHashDescri
                                                 out aOutput;const aOutputSize:TRNLSizeUInt;
                                                 const aSecret;const aSecretSize:TRNLSizeUInt;
                                                 const aLabel:TRNLRawByteString;
-                                                const aContext;const aContextSize:TRNLSizeUInt):boolean;
+                                                const aContext;const aContextSize:TRNLSizeUInt;
+                                                const aDatagram:boolean):boolean;
 var HKDFLabel:TRNLTLS13HKDFLabel;
     LabelSize,Size:TRNLSizeUInt;
 begin
@@ -14279,7 +14405,11 @@ begin
 
   TRNLMemoryAccess.StoreBigEndianUInt16(HKDFLabel[0],TRNLUInt16(aOutputSize));
   HKDFLabel[2]:=TRNLUInt8(LabelSize);
-  Move(LabelPrefix[0],HKDFLabel[3],SizeOf(LabelPrefix));
+  if aDatagram then begin
+   Move(DatagramPrefix[0],HKDFLabel[3],SizeOf(DatagramPrefix));
+  end else begin
+   Move(LabelPrefix[0],HKDFLabel[3],SizeOf(LabelPrefix));
+  end;
   if Length(aLabel)>0 then begin
    Move(aLabel[1],HKDFLabel[3+SizeOf(LabelPrefix)],Length(aLabel));
   end;
@@ -14307,7 +14437,8 @@ class function TRNLTLS13KeySchedule.DeriveSecret(const aDescriptor:TRNLHashDescr
                                                  out aSecret;
                                                  const aParentSecret;const aParentSecretSize:TRNLSizeUInt;
                                                  const aLabel:TRNLRawByteString;
-                                                 const aTranscriptHash;const aTranscriptHashSize:TRNLSizeUInt):boolean;
+                                                 const aTranscriptHash;const aTranscriptHashSize:TRNLSizeUInt;
+                                                 const aDatagram:boolean):boolean;
 begin
  // RFC 8446 section 7.1: Derive-Secret is HKDF-Expand-Label with the transcript hash as the context
  // and the hash's own length as the output length, and nothing else. An invalid descriptor arrives
@@ -14316,7 +14447,7 @@ begin
                      aSecret,aDescriptor.HashSize,
                      aParentSecret,aParentSecretSize,
                      aLabel,
-                     aTranscriptHash,aTranscriptHashSize);
+                     aTranscriptHash,aTranscriptHashSize,aDatagram);
 end;
 
 class procedure TRNLSHA256.SelfTest;
@@ -17021,8 +17152,8 @@ end;
 
 // Two anchors, and they do different jobs.
 //
-// The first is RFC 8448: it prints a server handshake traffic secret and the write key and iv
-// expanded out of it, so the labels "key" and "iv" are pinned against numbers somebody else derived.
+// The first is the RFC 8448 stream write key. The datagram vector below uses the same input
+// secret with the separate RFC 9147 label prefix.
 // That handshake uses AES-128-GCM, hence a key of sixteen bytes rather than the thirty two this
 // cipher suite wants - which is the point of checking it at that length, since the requested length
 // travels inside HkdfLabel and is therefore part of what has to agree.
@@ -17047,19 +17178,19 @@ const TrafficSecret:array[0..31] of TRNLUInt8=
        );
       ExpectedIV:array[0..11] of TRNLUInt8=
        (
-        $5d,$31,$3e,$b2,$67,$12,$76,$ee,$13,$00,$0b,$30
+        $5a,$3c,$35,$48,$c5,$94,$ea,$24,$18,$c1,$7a,$a7
        );
       ExpectedKey:array[0..31] of TRNLUInt8=
        (
-        $ac,$70,$44,$3f,$7f,$e3,$bd,$af,$56,$8b,$1d,$cd,
-        $b0,$a7,$f3,$fe,$a0,$98,$bc,$a1,$89,$c3,$45,$5b,
-        $a4,$1f,$cd,$9d,$48,$83,$48,$a4
+        $33,$e2,$6e,$34,$44,$f8,$ac,$a0,$17,$98,$e6,$40,
+        $ec,$c6,$b7,$03,$7b,$3d,$10,$cf,$f5,$05,$af,$bd,
+        $b4,$85,$85,$39,$90,$cf,$cc,$77
        );
       ExpectedSequenceNumberKey:array[0..31] of TRNLUInt8=
        (
-        $15,$1b,$04,$0f,$8e,$6d,$de,$3a,$1c,$3a,$dd,$5c,
-        $98,$be,$0d,$0f,$4f,$22,$82,$ed,$e4,$b9,$75,$63,
-        $5e,$b5,$27,$82,$65,$6b,$f9,$25
+        $c6,$0a,$4f,$ee,$c4,$38,$aa,$21,$b5,$02,$10,$28,
+        $90,$ba,$8d,$e0,$87,$ad,$c3,$76,$5b,$c6,$03,$31,
+        $09,$4e,$d3,$21,$f1,$b9,$7b,$ea
        );
       Content:array[0..19] of TRNLUInt8=
        (
@@ -17068,14 +17199,13 @@ const TrafficSecret:array[0..31] of TRNLUInt8=
        );
       EPOCH=2;
       SEQUENCE_NUMBER=$1234;
-      // Header 2e 7a e3 00 25: fixed bits 001, no connection id, a two byte sequence number, a
-      // length, and epoch two in the low bits. 7a e3 is $1234 with the mask 68 d7 over it.
+      // The header carries epoch two and the sequence number $1234 masked with $0034.
       ExpectedDatagram:array[0..41] of TRNLUInt8=
        (
-        $2e,$7a,$e3,$00,$25,$9d,$56,$fa,$0f,$b4,$e8,$7e,
-        $44,$1e,$7d,$5d,$f4,$e5,$71,$f8,$57,$77,$6c,$66,
-        $46,$d6,$b8,$07,$f1,$5c,$a3,$7b,$3e,$0e,$28,$e0,
-        $3a,$68,$5c,$00,$1b,$21
+        $2e,$12,$00,$00,$25,$4e,$c3,$de,$61,$0a,$31,$2b,
+        $b7,$a3,$2d,$40,$19,$1c,$63,$aa,$b2,$96,$fe,$04,
+        $06,$bc,$06,$a4,$e7,$b6,$0c,$50,$25,$0c,$3e,$40,
+        $83,$f9,$7f,$ed,$d2,$91
        );
 var Keys:TRNLDTLSTrafficKeys;
     Window:TRNLDTLSReplayWindow;
@@ -27181,7 +27311,7 @@ begin
 
  Extensions:=Writer.BeginVector16;
 
- if Length(aServerName)>0 then begin
+ if TRNLTLS13ClientHello.IsHostName(aServerName) then begin
   Writer.WriteUInt16(EXTENSION_SERVER_NAME);
   Vector:=Writer.BeginVector16;
   Inner:=Writer.BeginVector16;
@@ -27538,7 +27668,7 @@ begin
 
  Extensions:=Writer.BeginVector16;
 
- if Length(aServerName)>0 then begin
+ if TRNLTLS13ClientHello.IsHostName(aServerName) then begin
   Writer.WriteUInt16(EXTENSION_SERVER_NAME);
   Vector:=Writer.BeginVector16;
   Inner:=Writer.BeginVector16;
@@ -28288,23 +28418,19 @@ begin
 
 end;
 
-function TRNLDTLS13Client.BuildClientHello(const aNow:TRNLTime):boolean;
+// Both attempts carry identical shares. Only the server's cookie may change.
+function TRNLDTLS13Client.BuildClientHello(const aNow:TRNLTime;const aCookie;const aCookieSize:TRNLSizeInt):boolean;
 var Body:array[0..(MaximumFlightSize-TRNLDTLS12Handshake.HeaderSize)-1] of TRNLUInt8;
     BodySize:TRNLSizeInt;
-    Nothing:TRNLUInt8;
 begin
 
  result:=false;
- Nothing:=0;
 
- // No cookie, ever. A cookie only comes back from a HelloRetryRequest, and this client refuses
- // those outright - see HandleServerHello for why offering both key shares makes that the only
- // sound answer.
  if not TRNLDTLS13ClientHello.Write_(Body[0],BodySize,SizeOf(Body),
                                      fClientRandom,
                                      fX25519PublicKey,
                                      fSecp256r1PublicKey[0],TRNLP256.PointSize,
-                                     Nothing,0,
+                                     aCookie,aCookieSize,
                                      fServerName,
                                      OffersRawPublicKey) then begin
   exit;
@@ -28330,13 +28456,13 @@ begin
  TRNLX25519.GeneratePublicPrivateKeyPair(fRandomGenerator,fX25519PublicKey,fX25519PrivateKey);
  TRNLP256.GenerateKeyPair(fRandomGenerator,fSecp256r1PrivateKey,fSecp256r1PublicKey);
 
- if not fKeySchedule.Initialize(TRNLSHA256.Descriptor) then begin
+ if not fKeySchedule.Initialize(TRNLSHA256.Descriptor,true) then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,0);
   exit;
  end;
 
  fTranscript.Initialize;
- if not BuildClientHello(aNow) then begin
+ if not BuildClientHello(aNow,fClientRandom,0) then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,0);
   exit;
  end;
@@ -28349,8 +28475,7 @@ procedure TRNLDTLS13Client.Update(const aNow:TRNLTime);
 begin
 
  if (not fFlightPending) or
-    (fState=RNL_DTLS13_CLIENT_STATE_FAILED) or
-    (fState=RNL_DTLS13_CLIENT_STATE_ESTABLISHED) then begin
+    (fState=RNL_DTLS13_CLIENT_STATE_FAILED) then begin
   exit;
  end;
  if aNow<fRetransmitAt then begin
@@ -28358,6 +28483,10 @@ begin
  end;
 
  if fCountRetransmissions>=MaximumRetransmissions then begin
+  if fState=RNL_DTLS13_CLIENT_STATE_ESTABLISHED then begin
+   fFlightPending:=false;
+   exit;
+  end;
   Fail(RNL_DTLS12_CLIENT_FAILURE_TIMEOUT,0);
   exit;
  end;
@@ -30039,6 +30168,17 @@ begin
  if not Writer.Valid then begin
   raise ERNL.Create('Invalid TLS certificate message');
  end;
+
+ // DTLS 1.2 omits the request context and all per-certificate extension vectors.
+ dec(Size,1+(2*length(aChain)));
+ SetLength(fCertificate12,Size);
+ Writer.Initialize(fCertificate12[0],Size);
+ Writer.WriteUInt24(Size-3);
+ for Index:=0 to high(aChain) do begin
+  Entry:=@aChain[Index];
+  Writer.WriteUInt24(Entry^.Size);
+  Writer.WriteBytes(Entry^.Data^[0],Entry^.Size);
+ end;
 end;
 
 // Only the scalar is secret in the long-lived credentials.
@@ -30408,8 +30548,9 @@ type TRNLTLS13Identifiers=array[0..(65536 div 8)-1] of TRNLUInt8;
 
      // All pointers into the ClientHello are valid only until the server flight has been queued.
      TRNLTLS13Offer=record
-      SessionID,Share:PRNLUInt8Array;
-      SessionIDSize,ShareSize,ShareCount:TRNLSizeInt;
+      SessionID,Share,Cookie:PRNLUInt8Array;
+      SessionIDSize,ShareSize,ShareCount,CookieSize:TRNLSizeInt;
+      ExtendedMasterSecret,RenegotiationInfo:boolean;
       Suite,Group:TRNLUInt16;
       ServerName,Protocol:TRNLRawByteString;
       RetryHash:TRNLSHA256Hash;
@@ -30553,9 +30694,10 @@ begin
  end;
 end;
 
-// Only a full TLS 1.3 handshake with an ephemeral share and a certificate is negotiated.
+// The stream and datagram handshakes share the extension parser and group selection.
 function RNLReadTLSOffer(const aBody;const aSize:TRNLSizeInt;const aScheme:TRNLUInt16;
-                         const aProtocols:TRNLRawByteString;out aOffer:TRNLTLS13Offer):TRNLUInt8;
+                         const aProtocols:TRNLRawByteString;out aOffer:TRNLTLS13Offer;
+                         const aDatagram:boolean=false):TRNLUInt8;
 const // Extensions whose contents may change across HelloRetryRequest.
       ExtensionPadding=21;
       ExtensionPreSharedKey=41;
@@ -30564,9 +30706,9 @@ var Reader,Inner,List:TRNLTLSReader;
     Seen:TRNLTLS13Identifiers;
     Stable:TRNLSHA256Context;
     Data:PRNLUInt8Array;
-    Size,Start:TRNLSizeInt;
-    Version,Suite,Kind:TRNLUInt16;
-    HasVersions,HasTLS13,HasGroups,HasShares,HasSignatures,HasScheme,HasALPN:boolean;
+    Size,Start,FixedSize:TRNLSizeInt;
+    Version,Suite,Kind,LegacyVersion,SelectedVersion:TRNLUInt16;
+    HasVersions,HasTLS13,HasGroups,HasShares,HasSignatures,HasScheme,HasALPN,HasDTLS12Suite,HasCookie:boolean;
 begin
  result:=TRNLTLS13Connection.ALERT_DECODE_ERROR;
  FillChar(aOffer,SizeOf(TRNLTLS13Offer),#0);
@@ -30575,13 +30717,44 @@ begin
  // The legacy session ID is echoed verbatim, including an empty one.
  if not (Reader.ReadUInt16(Version) and Reader.ReadBytes(Data,TRNLTLS13ClientHello.RandomSize) and
          Reader.ReadVector8(aOffer.SessionID,aOffer.SessionIDSize) and
-         (aOffer.SessionIDSize<=TRNLTLS13ClientHello.LegacySessionIDSize) and
-         Reader.ReadVector16(Data,Size) and (Size>=2) and ((Size and 1)=0)) then begin
+         (aOffer.SessionIDSize<=TRNLTLS13ClientHello.LegacySessionIDSize)) then begin
+  exit;
+ end;
+ Stable.Initialize;
+ Stable.Update(aBody,Reader.Mark);
+ if aDatagram then begin
+  LegacyVersion:=TRNLDTLS13ClientHello.VERSION_DTLS12;
+  SelectedVersion:=TRNLDTLS13ClientHello.VERSION_DTLS13;
+  if not Reader.ReadVector8(aOffer.Cookie,aOffer.CookieSize) then begin
+   exit;
+  end;
+ end else begin
+  LegacyVersion:=TRNLTLS13ClientHello.VERSION_TLS12;
+  SelectedVersion:=TRNLTLS13ClientHello.VERSION_TLS13;
+ end;
+
+ // The legacy cookie is the only variable field before the extensions on a datagram retry.
+ FixedSize:=Reader.Mark;
+ HasDTLS12Suite:=false;
+ HasCookie:=false;
+ if not (Reader.ReadVector16(Data,Size) and (Size>=2) and ((Size and 1)=0)) then begin
   exit;
  end;
  List.Initialize(Data^[0],Size);
  while List.ReadUInt16(Suite) do begin
-  if TRNLTLS13CipherSuite.Supported(Suite) then begin
+  if aDatagram then begin
+   case Suite of
+    TRNLDTLS12ClientHello.CIPHER_SUITE_ECDHE_ECDSA_CHACHA20_POLY1305:begin
+     HasDTLS12Suite:=true;
+    end;
+    TRNLDTLS13ClientHello.CIPHER_SUITE_CHACHA20_POLY1305_SHA256:begin
+     aOffer.Suite:=Suite;
+    end;
+    $00ff:begin
+     aOffer.RenegotiationInfo:=true;
+    end;
+   end;
+  end else if TRNLTLS13CipherSuite.Supported(Suite) then begin
    aOffer.Suite:=Suite;
    break;
   end;
@@ -30589,7 +30762,7 @@ begin
  if not Reader.ReadVector8(Data,Size) then begin
   exit;
  end;
- if (Version<>TRNLTLS13ClientHello.VERSION_TLS12) or Reader.AtEnd then begin
+ if (Version<>LegacyVersion) or Reader.AtEnd then begin
   result:=TRNLTLS13Connection.ALERT_PROTOCOL_VERSION;
   exit;
  end;
@@ -30599,8 +30772,7 @@ begin
  end;
 
  // The fixed fields and unchanged extensions must match on a second ClientHello.
- Stable.Initialize;
- Stable.Update(aBody,Reader.Mark);
+ Stable.Update(Reader.fData^[FixedSize],Reader.Mark-FixedSize);
  if not (Reader.ReadVector16(Data,Size) and Reader.AtEnd and (Size>0)) then begin
   exit;
  end;
@@ -30624,7 +30796,8 @@ begin
    result:=TRNLTLS13Connection.ALERT_ILLEGAL_PARAMETER;
    exit;
   end;
-  if (Kind<>TRNLTLS13ClientHello.EXTENSION_KEY_SHARE) and (Kind<>ExtensionPadding) and
+  if (aDatagram or (Kind<>TRNLTLS13ClientHello.EXTENSION_KEY_SHARE)) and
+     (Kind<>TRNLTLS13ClientHello.EXTENSION_COOKIE) and (Kind<>ExtensionPadding) and
      (Kind<>ExtensionPreSharedKey) and (Kind<>ExtensionEarlyData) then begin
    Stable.Update(Reader.fData^[Start],Reader.Mark-Start);
   end;
@@ -30658,8 +30831,41 @@ begin
     end;
    end;
    TRNLTLS13ClientHello.EXTENSION_COOKIE:begin
-    result:=TRNLTLS13Connection.ALERT_ILLEGAL_PARAMETER;
-    exit;
+    if (not aDatagram) or (aOffer.CookieSize<>0) or (Size<3) then begin
+     result:=TRNLTLS13Connection.ALERT_ILLEGAL_PARAMETER;
+     exit;
+    end;
+    Inner.Initialize(Data^[0],Size);
+    if not (Inner.ReadVector16(aOffer.Cookie,aOffer.CookieSize) and Inner.AtEnd) then begin
+     exit;
+    end;
+    HasCookie:=true;
+    continue;
+   end;
+   TRNLDTLS12ClientHello.EXTENSION_EXTENDED_MASTER_SECRET:begin
+    aOffer.ExtendedMasterSecret:=Size=0;
+    continue;
+   end;
+   $ff01:begin
+    if aDatagram and ((Size<>1) or (Data^[0]<>0)) then begin
+     exit;
+    end;
+    aOffer.RenegotiationInfo:=true;
+    continue;
+   end;
+   TRNLDTLS12ClientHello.EXTENSION_SERVER_CERTIFICATE_TYPE:begin
+    if aDatagram then begin
+     if (Size<2) or (Data^[0]<>(Size-1)) then begin
+      exit;
+     end;
+     while (Size>1) and (Data^[Size-1]<>TRNLDTLS12ClientHello.CERTIFICATE_TYPE_X509) do begin
+      dec(Size);
+     end;
+     if Size=1 then begin
+      exit;
+     end;
+    end;
+    continue;
    end;
    ExtensionPreSharedKey:begin
     if not Reader.AtEnd then begin
@@ -30696,7 +30902,7 @@ begin
     end;
     if Kind=TRNLTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS then begin
      HasVersions:=true;
-     HasTLS13:=RNLTLSListContains(List,TRNLTLS13ClientHello.VERSION_TLS13);
+     HasTLS13:=RNLTLSListContains(List,SelectedVersion);
     end else if Kind=TRNLTLS13ClientHello.EXTENSION_SIGNATURE_ALGORITHMS then begin
      HasSignatures:=true;
      HasScheme:=RNLTLSListContains(List,aScheme);
@@ -30710,7 +30916,17 @@ begin
 
  // Missing capabilities and malformed input have distinct alerts.
  Stable.Finalize(aOffer.RetryHash);
- if not HasVersions then begin
+ if aDatagram and (aOffer.CookieSize>0) and (HasCookie<>HasVersions) then begin
+  result:=TRNLTLS13Connection.ALERT_ILLEGAL_PARAMETER;
+ end else if aDatagram and not HasVersions then begin
+  if HasDTLS12Suite and HasScheme and HasGroups and aOffer.ExtendedMasterSecret and
+     RNLTLSListContains(aOffer.Groups,TRNLDTLS12ClientHello.NAMED_CURVE_SECP256R1) then begin
+   aOffer.Suite:=TRNLDTLS12ClientHello.CIPHER_SUITE_ECDHE_ECDSA_CHACHA20_POLY1305;
+   result:=0;
+  end else begin
+   result:=TRNLTLS13Connection.ALERT_HANDSHAKE_FAILURE;
+  end;
+ end else if not HasVersions then begin
   result:=TRNLTLS13Connection.ALERT_PROTOCOL_VERSION;
  end else if not (HasGroups and HasShares and HasSignatures) then begin
   result:=TRNLTLS13Connection.ALERT_MISSING_EXTENSION;
@@ -31016,6 +31232,887 @@ begin
  fPhase:=TRNLTLS13Phase.Established;
 end;
 
+// The queues preserve datagram boundaries even when the caller provides a short buffer.
+function TRNLDTLSServer.TQueue.Push(const aData;const aSize:TRNLSizeInt):boolean;
+var Slot:TRNLSizeInt;
+begin
+ result:=(Count<MaximumQueuedDatagrams) and (aSize>0);
+ if result then begin
+  Slot:=(Head+Count) mod MaximumQueuedDatagrams;
+  SetLength(Items[Slot],aSize);
+  Move(aData,Items[Slot][0],aSize);
+  inc(Count);
+ end;
+end;
+
+// Only a successful copy removes an entry.
+function TRNLDTLSServer.TQueue.Pop(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+begin
+ aSize:=0;
+ result:=(Count>0) and (length(Items[Head])<=aCapacity);
+ if result then begin
+  aSize:=length(Items[Head]);
+  Move(Items[Head][0],aData,aSize);
+  Items[Head]:=nil;
+  Head:=(Head+1) mod MaximumQueuedDatagrams;
+  dec(Count);
+ end;
+end;
+
+// Only a listener with a verified ClientHello can move the association out of its initial state.
+constructor TRNLDTLSServer.Create;
+var Epoch:TRNLUInt16;
+begin
+ inherited Create;
+ fState:=TRNLDTLSServerState.Closed;
+ fSendMessageSequence:=1;
+ fReassembler.Initialize;
+ for Epoch:=EpochLegacy to EpochApplication do begin
+  fWindows[Epoch].Initialize;
+ end;
+end;
+
+// No long-lived signing key is retained by an association.
+destructor TRNLDTLSServer.Destroy;
+begin
+ FillChar(fPrivateKey,SizeOf(fPrivateKey),#0);
+ FillChar(fExpectedFinished,SizeOf(fExpectedFinished),#0);
+ fSchedule12.Clear;
+ fRead12.Clear;
+ fWrite12.Clear;
+ fReadHandshake.Clear;
+ fWriteHandshake.Clear;
+ fRead13.Clear;
+ fWrite13.Clear;
+ inherited Destroy;
+end;
+
+// DTLS 1.2 has a single protected epoch. DTLS 1.3 separates handshake and application traffic.
+function TRNLDTLSServer.ApplicationEpoch:TRNLUInt16;
+begin
+ if fVersion=TRNLDTLS13ClientHello.VERSION_DTLS13 then begin
+  result:=EpochApplication;
+ end else begin
+  result:=EpochLegacy;
+ end;
+end;
+
+// Each record has a fresh sequence number, including a retransmission of an old message.
+function TRNLDTLSServer.QueueRecord(const aEpoch:TRNLUInt16;const aType:TRNLUInt8;
+                                    const aData;const aSize:TRNLSizeInt):boolean;
+type // One record fits the configured path budget.
+     TBuffer=array[0..MaximumDatagramSize-1] of TRNLUInt8;
+var Buffer:TBuffer;
+    Written:TRNLSizeUInt;
+    Number:TRNLUInt64;
+    Keys:PRNLDTLSTrafficKeys;
+begin
+ result:=false;
+ Number:=fSendNumbers[aEpoch];
+ if (Number>=$1000000000000) or (fOutgoing.Count>=MaximumQueuedDatagrams) then begin
+  exit;
+ end;
+
+ // The epoch determines both the wire header and the directional traffic keys.
+ case aEpoch of
+  0:begin
+   result:=TRNLDTLS12Record.WritePlain(Buffer,Written,SizeOf(Buffer),0,Number,aType,aData,aSize);
+  end;
+  EpochLegacy:begin
+   result:=TRNLDTLS12Record.Protect(Buffer,Written,SizeOf(Buffer),fWrite12,aEpoch,Number,aType,aData,aSize);
+  end;
+  else begin
+   if aEpoch=EpochHandshake then begin
+    Keys:=@fWriteHandshake;
+   end else begin
+    Keys:=@fWrite13;
+   end;
+   result:=TRNLDTLSRecord.Protect(Buffer,Written,SizeOf(Buffer),Keys^,aEpoch,Number,aType,aData,aSize);
+  end;
+ end;
+
+ // A number is consumed as soon as the record has been protected.
+ if result then begin
+  inc(fSendNumbers[aEpoch]);
+  result:=fOutgoing.Push(Buffer,Written);
+ end;
+end;
+
+// A new flight starts with a fresh backoff interval.
+procedure TRNLDTLSServer.ClearFlight;
+var Fragment:PFragment;
+begin
+ while fFlightCount>0 do begin
+  dec(fFlightCount);
+  Fragment:=@fFlight[fFlightCount];
+  Fragment^.Data:=nil;
+  Fragment^.Acknowledged:=false;
+  Fragment^.Count:=0;
+ end;
+ fRetries:=0;
+end;
+
+// Fragmentation affects only the wire. The transcript contains the complete message once.
+function TRNLDTLSServer.AddMessage(const aEpoch:TRNLUInt16;const aType:TRNLUInt8;
+                                   const aBody;const aSize:TRNLSizeInt):boolean;
+const HeaderSize=TRNLDTLS12Handshake.HeaderSize;
+var Offset,Size:TRNLSizeInt;
+    Fragment:PFragment;
+begin
+ result:=false;
+ if (aSize<0) or (aSize>TRNLDTLS12Reassembler.MaximumMessageSize) then begin
+  exit;
+ end;
+
+ // Even an empty ServerHelloDone has one handshake header.
+ Offset:=0;
+ repeat
+  if fFlightCount>=MaximumQueuedDatagrams then begin
+   exit;
+  end;
+  Size:=aSize-Offset;
+  if Size>MaximumFragmentSize then begin
+   Size:=MaximumFragmentSize;
+  end;
+  Fragment:=@fFlight[fFlightCount];
+  Fragment^.Epoch:=aEpoch;
+  Fragment^.ContentType:=TRNLDTLSRecord.CONTENT_TYPE_HANDSHAKE;
+  SetLength(Fragment^.Data,HeaderSize+Size);
+  TRNLDTLS12Handshake.WriteHeader(Fragment^.Data[0],aType,aSize,fSendMessageSequence,Offset,Size);
+  if Size>0 then begin
+   Move(PRNLUInt8Array(@aBody)^[Offset],Fragment^.Data[HeaderSize],Size);
+  end;
+  inc(fFlightCount);
+  inc(Offset,Size);
+ until Offset=aSize;
+
+ // Only the older transcript includes the DTLS message sequence.
+ if fVersion=TRNLDTLS13ClientHello.VERSION_DTLS13 then begin
+  fTranscript13.AddMessage(aType,aBody,aSize);
+ end else begin
+  fTranscript12.AddMessage(aType,fSendMessageSequence,aBody,aSize);
+ end;
+ inc(fSendMessageSequence);
+ result:=true;
+end;
+
+// A flight stays available for loss recovery until the peer advances the handshake.
+function TRNLDTLSServer.Transmit(const aNow:TRNLTime):boolean;
+var Index:TRNLSizeInt;
+    Fragment:PFragment;
+begin
+ result:=false;
+ if fOutgoing.Count+fFlightCount>MaximumQueuedDatagrams then begin
+  exit;
+ end;
+ for Index:=0 to fFlightCount-1 do begin
+  Fragment:=@fFlight[Index];
+  if Fragment^.Acknowledged then begin
+   continue;
+  end;
+  if Fragment^.Epoch=EpochHandshake then begin
+   Fragment^.Numbers[Fragment^.Count]:=fSendNumbers[Fragment^.Epoch];
+   inc(Fragment^.Count);
+  end;
+  if not QueueRecord(Fragment^.Epoch,Fragment^.ContentType,Fragment^.Data[0],length(Fragment^.Data)) then begin
+   exit;
+  end;
+ end;
+ fRetryAt:=TRNLUInt64(aNow)+(TRNLUInt64(1000) shl fRetries);
+ result:=true;
+end;
+
+// An authenticated ACK retires only the fragments whose record numbers it actually lists.
+procedure TRNLDTLSServer.HandleACK(const aContent;const aSize:TRNLSizeInt);
+var ACK:TRNLDTLS13ACK;
+    Number:TRNLDTLS13ACK.PRecordNumber;
+    Index,Entry,Attempt:TRNLSizeInt;
+    Fragment:PFragment;
+begin
+ if (fState<>TRNLDTLSServerState.AwaitingFinished) or not ACK.Parse(aContent,aSize) then begin
+  exit;
+ end;
+
+ // A valid handshake key also proves receipt of the initial ServerHello.
+ for Index:=0 to fFlightCount-1 do begin
+  Fragment:=@fFlight[Index];
+  if Fragment^.Epoch=0 then begin
+   Fragment^.Acknowledged:=true;
+  end;
+  for Entry:=0 to ACK.Count-1 do begin
+   Number:=@ACK.Numbers[Entry];
+   if Number^.Epoch=Fragment^.Epoch then begin
+    for Attempt:=0 to Fragment^.Count-1 do begin
+     if Number^.SequenceNumber=Fragment^.Numbers[Attempt] then begin
+      Fragment^.Acknowledged:=true;
+      break;
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
+// Only a flight waiting for a peer response needs a timer.
+procedure TRNLDTLSServer.Update(const aNow:TRNLTime);
+begin
+ if (fState>=TRNLDTLSServerState.Established) or (aNow<fRetryAt) then begin
+  exit;
+ end;
+ if fRetries>=MaximumRetries then begin
+  fState:=TRNLDTLSServerState.Failed;
+ end else begin
+  inc(fRetries);
+  if fOutgoing.Count>0 then begin
+   fRetryAt:=TRNLUInt64(aNow)+(TRNLUInt64(1000) shl fRetries);
+  end else if not Transmit(aNow) then begin
+   fState:=TRNLDTLSServerState.Failed;
+  end;
+ end;
+end;
+
+// Application datagrams fit one protected record without IP fragmentation on a typical path.
+function TRNLDTLSServer.Send(const aData;const aSize:TRNLSizeInt):boolean;
+begin
+ result:=(fState=TRNLDTLSServerState.Established) and (aSize>0) and (aSize<=MaximumApplicationSize) and
+         QueueRecord(ApplicationEpoch,TRNLDTLSRecord.CONTENT_TYPE_APPLICATION_DATA,aData,aSize);
+end;
+
+// The caller sends the complete result to Peer.
+function TRNLDTLSServer.PopOutgoingDatagram(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+begin
+ result:=fOutgoing.Pop(aData,aSize,aCapacity);
+end;
+
+// Only authenticated application records enter this queue.
+function TRNLDTLSServer.PopApplicationData(out aData;out aSize:TRNLSizeInt;const aCapacity:TRNLSizeInt):boolean;
+begin
+ result:=fIncoming.Pop(aData,aSize,aCapacity);
+end;
+
+// A close_notify follows any already queued application records.
+procedure TRNLDTLSServer.Close;
+const // A warning alert with the close_notify description.
+      Notify:array[0..1] of TRNLUInt8=
+       (
+        1,
+        0
+       );
+begin
+ if fState=TRNLDTLSServerState.Established then begin
+  QueueRecord(ApplicationEpoch,TRNLDTLSRecord.CONTENT_TYPE_ALERT,Notify,SizeOf(Notify));
+ end;
+ if fState<>TRNLDTLSServerState.Failed then begin
+  fState:=TRNLDTLSServerState.Closed;
+ end;
+end;
+
+type // All handshake bodies except Certificate fit in this scratch buffer.
+     TRNLDTLSHandshakeBuffer=array[0..511] of TRNLUInt8;
+
+// Both versions encode the ECDSA result as a scheme followed by a DER signature vector.
+function RNLWriteDTLSSignature(var aWriter:TRNLTLSWriter;const aCredentials:TRNLTLS13ServerCredentials;
+                               const aContent;const aSize:TRNLSizeInt):boolean;
+type // The largest supported signature has two P-384 components.
+     TSignature=array[0..RNLMaximumECDSASignatureSize-1] of TRNLUInt8;
+var Signature:TSignature;
+    Size:TRNLSizeInt;
+begin
+ result:=TRNLTLS13ServerCredentials.Sign(aCredentials.fCurve,aCredentials.fPrivateKey,aContent,aSize,
+                                         Signature,Size);
+ if result then begin
+  aWriter.WriteUInt16(aCredentials.fSignatureScheme);
+  aWriter.WriteUInt16(Size);
+  aWriter.WriteBytes(Signature,Size);
+  result:=aWriter.Valid;
+ end;
+end;
+
+// DTLS 1.2 signs both randoms and the exact encoded ephemeral curve parameters.
+function RNLBeginDTLS12(const aServer:TRNLDTLSServer;const aListener:TRNLDTLSListener;
+                        const aOffer:TRNLTLS13Offer;const aBody;const aSize:TRNLSizeInt):boolean;
+const // The last eight bytes signal a DTLS 1.3 capable server negotiating DTLS 1.2.
+      Downgrade:array[0..7] of TRNLUInt8=
+       (
+        $44,
+        $4f,
+        $57,
+        $4e,
+        $47,
+        $52,
+        $44,
+        $01
+       );
+      RandomsSize=2*SizeOf(TRNLTLS13Random);
+var Buffer:TRNLDTLSHandshakeBuffer;
+    Writer:TRNLTLSWriter;
+    Extensions:TRNLSizeInt;
+    Point:TRNLTLS13Point;
+    Credentials:TRNLTLS13ServerCredentials;
+begin
+ result:=false;
+ Credentials:=aListener.fCredentials;
+ aServer.fTranscript12.Initialize;
+ aServer.fTranscript12.AddMessage(TRNLDTLS12Handshake.TYPE_CLIENT_HELLO,1,aBody,aSize);
+ Move(PRNLUInt8Array(@aBody)^[2],aServer.fClientRandom,SizeOf(aServer.fClientRandom));
+ Move(Downgrade,aServer.fServerRandom[SizeOf(aServer.fServerRandom)-SizeOf(Downgrade)],SizeOf(Downgrade));
+
+ // The server requires extended master secret and never resumes a session.
+ Writer.Initialize(Buffer,SizeOf(Buffer));
+ Writer.WriteUInt16(aServer.fVersion);
+ Writer.WriteBytes(aServer.fServerRandom,SizeOf(aServer.fServerRandom));
+ Writer.WriteUInt8(0);
+ Writer.WriteUInt16(aOffer.Suite);
+ Writer.WriteUInt8(0);
+ Extensions:=Writer.BeginVector16;
+ Writer.WriteUInt16(TRNLDTLS12ClientHello.EXTENSION_EXTENDED_MASTER_SECRET);
+ Writer.WriteUInt16(0);
+ if aOffer.RenegotiationInfo then begin
+  Writer.WriteUInt16($ff01);
+  Writer.WriteUInt16(1);
+  Writer.WriteUInt8(0);
+ end;
+ Writer.EndVector16(Extensions);
+ if not (Writer.Valid and aServer.AddMessage(0,TRNLDTLS12Handshake.TYPE_SERVER_HELLO,Buffer,Writer.Size) and
+         aServer.AddMessage(0,TRNLDTLS12Handshake.TYPE_CERTIFICATE,Credentials.fCertificate12[0],
+                            length(Credentials.fCertificate12))) then begin
+  exit;
+ end;
+
+ // The first 64 bytes are included in the signature input only.
+ TRNLP256.GenerateKeyPair(aListener.fGenerator,aServer.fPrivateKey,Point);
+ Writer.Initialize(Buffer,SizeOf(Buffer));
+ Writer.WriteBytes(aServer.fClientRandom,SizeOf(aServer.fClientRandom));
+ Writer.WriteBytes(aServer.fServerRandom,SizeOf(aServer.fServerRandom));
+ Writer.WriteUInt8(3);
+ Writer.WriteUInt16(TRNLDTLS12ClientHello.NAMED_CURVE_SECP256R1);
+ Writer.WriteUInt8(SizeOf(Point));
+ Writer.WriteBytes(Point,SizeOf(Point));
+ aServer.fState:=TRNLDTLSServerState.AwaitingKeyExchange;
+ result:=RNLWriteDTLSSignature(Writer,Credentials,Buffer,Writer.Size) and
+         aServer.AddMessage(0,TRNLDTLS12Handshake.TYPE_SERVER_KEY_EXCHANGE,
+                            Buffer[RandomsSize],Writer.Size-RandomsSize) and
+         aServer.AddMessage(0,TRNLDTLS12Handshake.TYPE_SERVER_HELLO_DONE,Buffer,0);
+end;
+
+// ServerHello and HelloRetryRequest differ in their random and their final extension.
+function RNLWriteDTLS13Hello(out aBuffer:TRNLDTLSHandshakeBuffer;out aSize:TRNLSizeInt;
+                             const aOffer:TRNLTLS13Offer;const aRandom;const aValue;
+                             const aValueSize:TRNLSizeInt;const aRetry:boolean):boolean;
+var Writer:TRNLTLSWriter;
+    Extensions,Inner:TRNLSizeInt;
+begin
+ Writer.Initialize(aBuffer,SizeOf(aBuffer));
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.VERSION_DTLS12);
+ Writer.WriteBytes(aRandom,SizeOf(TRNLTLS13Random));
+ Writer.WriteUInt8(aOffer.SessionIDSize);
+ if aOffer.SessionIDSize>0 then begin
+  Writer.WriteBytes(aOffer.SessionID^[0],aOffer.SessionIDSize);
+ end;
+ Writer.WriteUInt16(aOffer.Suite);
+ Writer.WriteUInt8(0);
+
+ // supported_versions carries the actual version on both attempts.
+ Extensions:=Writer.BeginVector16;
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS);
+ Writer.WriteUInt16(2);
+ Writer.WriteUInt16(TRNLDTLS13ClientHello.VERSION_DTLS13);
+ if aRetry then begin
+  Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_COOKIE);
+  Inner:=Writer.BeginVector16;
+ end else begin
+  Writer.WriteUInt16(TRNLDTLS13ClientHello.EXTENSION_KEY_SHARE);
+  Inner:=Writer.BeginVector16;
+  Writer.WriteUInt16(aOffer.Group);
+ end;
+ Writer.WriteUInt16(aValueSize);
+ Writer.WriteBytes(aValue,aValueSize);
+ Writer.EndVector16(Inner);
+ Writer.EndVector16(Extensions);
+ aSize:=Writer.Size;
+ result:=Writer.Valid;
+end;
+
+// Only the expected Finished and the directional record keys survive the server flight.
+function RNLBeginDTLS13(const aServer:TRNLDTLSServer;const aListener:TRNLDTLSListener;
+                        const aOffer:TRNLTLS13Offer;const aBody;const aSize:TRNLSizeInt):boolean;
+const Epoch=TRNLDTLSServer.EpochHandshake;
+      EncryptedExtensions=8;
+var Buffer,SignedContent:TRNLDTLSHandshakeBuffer;
+    Writer:TRNLTLSWriter;
+    Point:TRNLTLS13Point;
+    Size,PointSize:TRNLSizeInt;
+    Schedule:TRNLDTLS13KeySchedule;
+    Credentials:TRNLTLS13ServerCredentials;
+    Hash,VerifyData:TRNLSHA256Hash;
+begin
+ result:=false;
+ Credentials:=aListener.fCredentials;
+ aServer.fTranscript13.AddMessage(TRNLDTLS12Handshake.TYPE_CLIENT_HELLO,aBody,aSize);
+ try
+  // ServerHello is the last unprotected record of this association.
+  if not (Schedule.Initialize(TRNLSHA256.Descriptor,true) and
+          RNLServerKeyExchange(aListener.fGenerator,aOffer.Group,aOffer.Share,aOffer.ShareSize,
+                               Point,PointSize,Schedule) and
+          RNLWriteDTLS13Hello(Buffer,Size,aOffer,aServer.fServerRandom,Point,PointSize,false) and
+          aServer.AddMessage(0,TRNLDTLS12Handshake.TYPE_SERVER_HELLO,Buffer,Size)) then begin
+   exit;
+  end;
+  aServer.fTranscript13.Snapshot(Hash);
+  if not (Schedule.DeriveHandshakeTrafficSecrets(Hash,SizeOf(Hash)) and
+          aServer.fReadHandshake.DeriveFrom(Schedule.ClientHandshakeTrafficSecret,SizeOf(Hash)) and
+          aServer.fWriteHandshake.DeriveFrom(Schedule.ServerHandshakeTrafficSecret,SizeOf(Hash))) then begin
+   exit;
+  end;
+
+  // Empty EncryptedExtensions selects the default X.509 certificate format.
+  Writer.Initialize(Buffer,SizeOf(Buffer));
+  Writer.WriteUInt16(0);
+  if not (aServer.AddMessage(Epoch,EncryptedExtensions,Buffer,Writer.Size) and
+          aServer.AddMessage(Epoch,TRNLDTLS12Handshake.TYPE_CERTIFICATE,Credentials.fCertificate[0],
+                             length(Credentials.fCertificate))) then begin
+   exit;
+  end;
+
+  // CertificateVerify authenticates everything up to and including the chain.
+  aServer.fTranscript13.Snapshot(Hash);
+  Writer.Initialize(Buffer,SizeOf(Buffer));
+  if not (TRNLDTLS13CertificateVerify.BuildSignedContent(SignedContent,Size,SizeOf(SignedContent),
+                                                         TRNLDTLS13CertificateVerify.ServerContext,
+                                                         Hash,SizeOf(Hash)) and
+          RNLWriteDTLSSignature(Writer,Credentials,SignedContent,Size) and
+          aServer.AddMessage(Epoch,TRNLDTLS12Handshake.TYPE_CERTIFICATE_VERIFY,Buffer,Writer.Size)) then begin
+   exit;
+  end;
+
+  // The two Finished messages cover distinct snapshots of the transcript.
+  aServer.fTranscript13.Snapshot(Hash);
+  if not (TRNLDTLS13KeySchedule.ComputeVerifyData(Schedule.Descriptor,VerifyData,
+                                                  Schedule.ServerHandshakeTrafficSecret,SizeOf(Hash),
+                                                  Hash,SizeOf(Hash),true) and
+          aServer.AddMessage(Epoch,TRNLDTLS12Handshake.TYPE_FINISHED,VerifyData,SizeOf(VerifyData))) then begin
+   exit;
+  end;
+  aServer.fTranscript13.Snapshot(Hash);
+  aServer.fState:=TRNLDTLSServerState.AwaitingFinished;
+  result:=TRNLDTLS13KeySchedule.ComputeVerifyData(Schedule.Descriptor,aServer.fExpectedFinished,
+                                                  Schedule.ClientHandshakeTrafficSecret,SizeOf(Hash),
+                                                  Hash,SizeOf(Hash),true) and
+          Schedule.DeriveMasterSecret and Schedule.DeriveApplicationTrafficSecrets(Hash,SizeOf(Hash)) and
+          aServer.fRead13.DeriveFrom(Schedule.ClientApplicationTrafficSecret,SizeOf(Hash)) and
+          aServer.fWrite13.DeriveFrom(Schedule.ServerApplicationTrafficSecret,SizeOf(Hash));
+ finally
+  Schedule.Clear;
+ end;
+end;
+
+// A fresh listener key invalidates outstanding cookies after a restart.
+constructor TRNLDTLSListener.Create(const aGenerator:TRNLRandomGenerator;
+                                    const aCredentials:TRNLTLS13ServerCredentials;const aAllowDTLS12:boolean);
+begin
+ inherited Create;
+ if not (assigned(aGenerator) and assigned(aCredentials)) then begin
+  raise ERNL.Create('Missing DTLS random generator or credentials');
+ end;
+ fGenerator:=aGenerator;
+ fCredentials:=aCredentials;
+ if length(fCredentials.fCertificate)>TRNLDTLS12Reassembler.MaximumMessageSize then begin
+  raise ERNL.Create('DTLS certificate chain exceeds the handshake limit');
+ end;
+ fAllowDTLS12:=aAllowDTLS12;
+ fGenerator.GetRandomBytes(fCookieKey,SizeOf(fCookieKey));
+end;
+
+// Credentials and generator are borrowed.
+destructor TRNLDTLSListener.Destroy;
+begin
+ FillChar(fCookieKey,SizeOf(fCookieKey),#0);
+ inherited Destroy;
+end;
+
+type // The timestamp leaves 24 bytes for a truncated HMAC-SHA256 tag in the legacy cookie.
+     TRNLDTLSCookieTag=array[0..TRNLDTLS12ClientHello.MaximumCookieSize-SizeOf(TRNLUInt64)-1] of TRNLUInt8;
+
+     // The legacy cookie fits 32 bytes. DTLS 1.3 also carries the first transcript hash.
+     TRNLDTLSCookie=packed record
+      Issued:TRNLUInt64;
+      Tag:TRNLDTLSCookieTag;
+      FirstHash:TRNLSHA256Hash;
+     end;
+
+// The MAC binds the cookie to the peer, protocol and unchanged fields of the ClientHello.
+function RNLCheckDTLSCookie(const aPeer:TRNLAddress;const aNow:TRNLTime;const aKey:TRNLKey;
+                            const aOffer:TRNLTLS13Offer;const aBody;const aSize:TRNLSizeInt;
+                            out aCookie:TRNLDTLSCookie;out aCookieSize:TRNLSizeInt):boolean;
+type // Fixed length fields avoid ambiguity at the boundaries of the MAC input.
+     TInput=packed record
+      Peer:TRNLAddress;
+      Suite:TRNLUInt16;
+      Issued:TRNLUInt64;
+      FirstHash,StableHash:TRNLSHA256Hash;
+     end;
+var Input:TInput;
+    Hash:TRNLSHA256Hash;
+    Transcript:TRNLDTLS13Transcript;
+begin
+ result:=false;
+ FillChar(aCookie,SizeOf(aCookie),#0);
+ if aOffer.Suite=TRNLDTLS13ClientHello.CIPHER_SUITE_CHACHA20_POLY1305_SHA256 then begin
+  aCookieSize:=SizeOf(aCookie);
+ end else begin
+  aCookieSize:=SizeOf(aCookie)-SizeOf(aCookie.FirstHash);
+ end;
+
+ // The first hash allows reconstruction of message_hash without keeping per-peer state.
+ if aOffer.CookieSize=0 then begin
+  aCookie.Issued:=TRNLUInt64(aNow);
+  if aCookieSize=SizeOf(aCookie) then begin
+   Transcript.Initialize;
+   Transcript.AddMessage(TRNLDTLS12Handshake.TYPE_CLIENT_HELLO,aBody,aSize);
+   Transcript.Snapshot(aCookie.FirstHash);
+  end;
+ end else begin
+  if aOffer.CookieSize<>aCookieSize then begin
+   exit;
+  end;
+  Move(aOffer.Cookie^[0],aCookie,aCookieSize);
+  if (aCookie.Issued>TRNLUInt64(aNow)) or ((TRNLUInt64(aNow)-aCookie.Issued)>60000) then begin
+   exit;
+  end;
+ end;
+
+ // The timestamp and first hash are trusted only after the constant-time tag check.
+ Input.Peer:=aPeer;
+ Input.Suite:=aOffer.Suite;
+ Input.Issued:=aCookie.Issued;
+ Input.FirstHash:=aCookie.FirstHash;
+ Input.StableHash:=aOffer.RetryHash;
+ if not TRNLHMAC.Process(TRNLSHA256.Descriptor,Hash,aKey,SizeOf(aKey),Input,SizeOf(Input)) then begin
+  exit;
+ end;
+ if aOffer.CookieSize=0 then begin
+  Move(Hash,aCookie.Tag,SizeOf(aCookie.Tag));
+  result:=true;
+ end else begin
+  result:=TRNLMemory.SecureIsEqual(Hash,aCookie.Tag,SizeOf(aCookie.Tag));
+ end;
+end;
+
+// Only a single complete ClientHello is processed on the stateless path.
+function TRNLDTLSListener.Accept(const aPeer:TRNLAddress;const aData;const aSize:TRNLSizeInt;const aNow:TRNLTime;
+                                 out aReply;out aReplySize:TRNLSizeInt;const aCapacity:TRNLSizeInt):TRNLDTLSServer;
+const HeaderSize=TRNLDTLS12Handshake.HeaderSize;
+type // The record reader also accepts the legacy DTLS 1.0 header on the first flight.
+     TContent=array[0..TRNLDTLS12Record.MaximumContentSize-1] of TRNLUInt8;
+var Content:TContent;
+    Retry:TRNLDTLSHandshakeBuffer;
+    Offer:TRNLTLS13Offer;
+    Cookie:TRNLDTLSCookie;
+    Epoch,Sequence:TRNLUInt16;
+    Kind,MessageType:TRNLUInt8;
+    Number:TRNLUInt64;
+    Size,Consumed,Written:TRNLSizeUInt;
+    BodySize,Offset,FragmentSize,CookieSize,RetrySize:TRNLSizeInt;
+    Modern,Started:boolean;
+    Server:TRNLDTLSServer;
+begin
+ result:=nil;
+ aReplySize:=0;
+ if (aSize<=0) or (aSize>65535) or (aCapacity<0) or
+    not TRNLDTLS12Record.ReadPlain(Content,Size,Kind,Epoch,Number,Consumed,SizeOf(Content),aData,aSize) or
+    (Epoch<>0) or (Kind<>TRNLDTLSRecord.CONTENT_TYPE_HANDSHAKE) or
+    not TRNLDTLS12Handshake.ReadHeader(Content,Size,MessageType,BodySize,Sequence,Offset,FragmentSize) or
+    (MessageType<>TRNLDTLS12Handshake.TYPE_CLIENT_HELLO) or (Offset<>0) or (FragmentSize<>BodySize) or
+    (BodySize+HeaderSize<>TRNLSizeInt(Size)) then begin
+  exit;
+ end;
+
+ // A retry never changes the chosen group. An initial share must already be usable.
+ if RNLReadTLSOffer(Content[HeaderSize],BodySize,fCredentials.fSignatureScheme,'',Offer,true)<>0 then begin
+  exit;
+ end;
+ Modern:=Offer.Suite=TRNLDTLS13ClientHello.CIPHER_SUITE_CHACHA20_POLY1305_SHA256;
+ if (Modern and (Offer.ShareSize=0)) or ((not Modern) and not fAllowDTLS12) or
+    ((Offer.CookieSize=0) and (Sequence<>0)) or ((Offer.CookieSize>0) and (Sequence<>1)) or
+    not RNLCheckDTLSCookie(aPeer,aNow,fCookieKey,Offer,Content[HeaderSize],BodySize,Cookie,CookieSize) then begin
+  exit;
+ end;
+
+ // The same encoder reconstructs HelloRetryRequest when the cookie returns.
+ if Modern then begin
+  MessageType:=TRNLDTLS12Handshake.TYPE_SERVER_HELLO;
+  if not RNLWriteDTLS13Hello(Retry,RetrySize,Offer,TRNLDTLS13ServerHello.HelloRetryRequestRandom,
+                             Cookie,CookieSize,true) then begin
+   exit;
+  end;
+ end else begin
+  MessageType:=TRNLDTLS12Handshake.TYPE_HELLO_VERIFY_REQUEST;
+  TRNLMemoryAccess.StoreBigEndianUInt16(Retry[0],$feff);
+  Retry[2]:=CookieSize;
+  Move(Cookie,Retry[3],CookieSize);
+  RetrySize:=3+CookieSize;
+ end;
+
+ // An unverified source receives at most a single small challenge.
+ if Offer.CookieSize=0 then begin
+  TRNLDTLS12Handshake.WriteHeader(Content,MessageType,RetrySize,0,0,RetrySize);
+  Move(Retry,Content[HeaderSize],RetrySize);
+  if (RetrySize+HeaderSize+TRNLDTLS12Record.HeaderSize<=3*aSize) and
+     TRNLDTLS12Record.WritePlain(aReply,Written,aCapacity,0,Number,TRNLDTLSRecord.CONTENT_TYPE_HANDSHAKE,
+                                 Content,HeaderSize+RetrySize) then begin
+   aReplySize:=Written;
+  end;
+  exit;
+ end;
+
+ // Expensive operations and persistent allocations start only after address validation.
+ Server:=TRNLDTLSServer.Create;
+ try
+  Server.fPeer:=aPeer;
+  Server.fServerName:=Offer.ServerName;
+  Server.fSendNumbers[0]:=Number;
+  fGenerator.GetRandomBytes(Server.fServerRandom,SizeOf(Server.fServerRandom));
+  if Modern then begin
+   Server.fVersion:=TRNLDTLS13ClientHello.VERSION_DTLS13;
+   Server.fTranscript13.InitializeWithMessageHash(Cookie.FirstHash,SizeOf(Cookie.FirstHash));
+   Server.fTranscript13.AddMessage(MessageType,Retry,RetrySize);
+   Started:=RNLBeginDTLS13(Server,self,Offer,Content[HeaderSize],BodySize);
+  end else begin
+   Server.fVersion:=TRNLDTLS13ClientHello.VERSION_DTLS12;
+   Started:=RNLBeginDTLS12(Server,self,Offer,Content[HeaderSize],BodySize);
+  end;
+  if Started and Server.Transmit(aNow) then begin
+   result:=Server;
+   Server:=nil;
+  end;
+ finally
+  Server.Free;
+ end;
+end;
+
+// The validated client point completes DTLS 1.2 ECDHE and fixes the EMS session hash.
+function TRNLDTLSServer.HandleKeyExchange(const aBody;const aSize:TRNLSizeInt):boolean;
+type // The key block contains both directions in wire order.
+     TBlock=array[0..TRNLDTLS12TrafficKeys.KeyBlockSize-1] of TRNLUInt8;
+var Shared:TRNLTLS13Scalar;
+    Block:TBlock;
+    Hash:TRNLSHA256Hash;
+    Data:PRNLUInt8Array;
+begin
+ result:=false;
+ Data:=PRNLUInt8Array(@aBody);
+ try
+  // Only an uncompressed point on the negotiated curve is accepted.
+  if (aSize<>1+TRNLP256.PointSize) or (Data^[0]<>TRNLP256.PointSize) or
+     not TRNLP256.SharedSecret(Shared,fPrivateKey,Data^[1],TRNLP256.PointSize) then begin
+   exit;
+  end;
+
+  // ChangeCipherSpec and Finished may follow in the same datagram.
+  fTranscript12.AddMessage(TRNLDTLS12Handshake.TYPE_CLIENT_KEY_EXCHANGE,2,aBody,aSize);
+  fTranscript12.Snapshot(Hash);
+  if not (fSchedule12.DeriveExtendedMasterSecret(Shared,SizeOf(Shared),Hash,SizeOf(Hash)) and
+          fSchedule12.DeriveKeyBlock(Block,SizeOf(Block),fClientRandom,fServerRandom) and
+          fSchedule12.DeriveVerifyData(fExpectedFinished,true,Hash,SizeOf(Hash))) then begin
+   exit;
+  end;
+  TRNLDTLS12TrafficKeys.SplitKeyBlock(fRead12,fWrite12,Block);
+  fState:=TRNLDTLSServerState.AwaitingChangeCipherSpec;
+  result:=true;
+ finally
+  FillChar(Shared,SizeOf(Shared),#0);
+  FillChar(Block,SizeOf(Block),#0);
+  FillChar(fPrivateKey,SizeOf(fPrivateKey),#0);
+ end;
+end;
+
+// A lost final flight is recovered when the peer repeats its authenticated Finished.
+function TRNLDTLSServer.Finish(const aNumber:TRNLUInt64;const aNow:TRNLTime):boolean;
+type // A single record number follows the vector length.
+     TACKBody=array[0..1+TRNLDTLS13ACK.RecordNumberSize] of TRNLUInt8;
+var ACK:TRNLDTLS13ACK;
+    Body:TACKBody;
+    Fragment:PFragment;
+    Size:TRNLSizeInt;
+    Hash,VerifyData:TRNLSHA256Hash;
+begin
+ result:=false;
+ if fVersion=TRNLDTLS13ClientHello.VERSION_DTLS13 then begin
+  // Every retransmission arrives under a new number and needs a matching ACK.
+  ClearFlight;
+  fWriteHandshake.Clear;
+  ACK.Initialize;
+  result:=ACK.Add(EpochHandshake,aNumber) and ACK.Write_(Body,Size,SizeOf(Body)) and
+          QueueRecord(EpochApplication,TRNLDTLSRecord.CONTENT_TYPE_ACK,Body,Size);
+ end else begin
+  // The legacy server sends its own Finished after the client's.
+  if fState<>TRNLDTLSServerState.Established then begin
+   ClearFlight;
+   fTranscript12.AddMessage(TRNLDTLS12Handshake.TYPE_FINISHED,3,fExpectedFinished,
+                            TRNLDTLS12KeySchedule.VerifyDataSize);
+   fTranscript12.Snapshot(Hash);
+   if not fSchedule12.DeriveVerifyData(VerifyData,false,Hash,SizeOf(Hash)) then begin
+    exit;
+   end;
+   fSchedule12.Clear;
+   Fragment:=@fFlight[0];
+   Fragment^.Epoch:=0;
+   Fragment^.ContentType:=TRNLDTLS12Record.CONTENT_TYPE_CHANGE_CIPHER_SPEC;
+   SetLength(Fragment^.Data,1);
+   Fragment^.Data[0]:=1;
+   fFlightCount:=1;
+   if not AddMessage(EpochLegacy,TRNLDTLS12Handshake.TYPE_FINISHED,VerifyData,
+                     TRNLDTLS12KeySchedule.VerifyDataSize) then begin
+    exit;
+   end;
+  end;
+  result:=Transmit(aNow);
+ end;
+ if result then begin
+  fState:=TRNLDTLSServerState.Established;
+ end;
+end;
+
+// Only the expected message in its assigned epoch may advance the reassembler.
+procedure TRNLDTLSServer.HandleHandshake(const aEpoch:TRNLUInt16;const aNumber:TRNLUInt64;
+                                         const aData;const aSize:TRNLSizeInt;const aNow:TRNLTime);
+var MessageType:TRNLUInt8;
+    Sequence:TRNLUInt16;
+    Size,Offset,FragmentSize,Consumed:TRNLSizeInt;
+    Valid:boolean;
+begin
+ if not TRNLDTLS12Handshake.ReadHeader(aData,aSize,MessageType,Size,Sequence,Offset,FragmentSize) then begin
+  exit;
+ end;
+
+ // ClientKeyExchange is the last unprotected handshake message in DTLS 1.2.
+ if aEpoch=0 then begin
+  if (fState<>TRNLDTLSServerState.AwaitingKeyExchange) or (Sequence<>2) or
+     (MessageType<>TRNLDTLS12Handshake.TYPE_CLIENT_KEY_EXCHANGE) or (Size<>1+TRNLP256.PointSize) then begin
+   exit;
+  end;
+ end else begin
+  if (fState<TRNLDTLSServerState.AwaitingFinished) or (MessageType<>TRNLDTLS12Handshake.TYPE_FINISHED) or
+     not (((aEpoch=EpochLegacy) and (Sequence=3) and (Size=TRNLDTLS12KeySchedule.VerifyDataSize)) or
+          ((aEpoch=EpochHandshake) and (Sequence=2) and (Size=SizeOf(fExpectedFinished)))) then begin
+   exit;
+  end;
+ end;
+
+ // Fragments may arrive out of order or overlap a previous transmission.
+ if not (fReassembler.Add(aData,aSize,Consumed) and fReassembler.Complete) then begin
+  exit;
+ end;
+ if aEpoch=0 then begin
+  Valid:=HandleKeyExchange(fReassembler.Body^[0],Size);
+ end else begin
+  Valid:=TRNLMemory.SecureIsEqual(fExpectedFinished,fReassembler.Body^[0],Size) and Finish(aNumber,aNow);
+ end;
+ fReassembler.Initialize;
+ if not Valid and (fState<>TRNLDTLSServerState.Established) then begin
+  fState:=TRNLDTLSServerState.Failed;
+ end;
+end;
+
+// The record layer owns authentication and replay windows. A bad record cannot advance either epoch.
+procedure TRNLDTLSServer.ProcessDatagram(const aPeer:TRNLAddress;const aData;const aSize:TRNLSizeInt;
+                                         const aNow:TRNLTime);
+type // One datagram may hold several records, each bounded by the protocol maximum.
+     TContent=array[0..TRNLDTLS12Record.MaximumContentSize-1] of TRNLUInt8;
+var Content:TContent;
+    Data:PRNLUInt8Array;
+    Kind:TRNLUInt8;
+    Epoch:TRNLUInt16;
+    Number:TRNLUInt64;
+    Size,Consumed:TRNLSizeUInt;
+    Position,Remaining,RecordSize:TRNLSizeInt;
+    Keys:PRNLDTLSTrafficKeys;
+    Valid:boolean;
+begin
+ if (not fPeer.Equals(aPeer)) or (aSize<=0) or (aSize>65535) then begin
+  exit;
+ end;
+ Data:=PRNLUInt8Array(@aData);
+ Position:=0;
+ while (Position<aSize) and (fState<TRNLDTLSServerState.Closed) do begin
+  Remaining:=aSize-Position;
+
+  // DTLS 1.3 never accepts another plaintext record after the verified ClientHello.
+  if fVersion=TRNLDTLS13ClientHello.VERSION_DTLS13 then begin
+   Epoch:=Data^[Position] and 3;
+   if Epoch=EpochHandshake then begin
+    Keys:=@fReadHandshake;
+   end else if (Epoch=EpochApplication) and (fState=TRNLDTLSServerState.Established) then begin
+    Keys:=@fRead13;
+   end else begin
+    exit;
+   end;
+   if not TRNLDTLSRecord.Unprotect(Content,Size,Kind,Number,Consumed,SizeOf(Content),Keys^,Epoch,
+                                   fWindows[Epoch],Data^[Position],Remaining) then begin
+    exit;
+   end;
+   inc(Position,TRNLSizeInt(Consumed));
+  end else begin
+
+   // An old epoch-zero record may precede a retransmitted Finished in the same datagram.
+   if Remaining<TRNLDTLS12Record.HeaderSize then begin
+    exit;
+   end;
+   RecordSize:=TRNLDTLS12Record.HeaderSize+TRNLMemoryAccess.LoadBigEndianUInt16(Data^[Position+11]);
+   if RecordSize>Remaining then begin
+    exit;
+   end;
+   Epoch:=TRNLMemoryAccess.LoadBigEndianUInt16(Data^[Position+3]);
+   if (Epoch=0) and (fState<TRNLDTLSServerState.AwaitingFinished) then begin
+    Valid:=TRNLDTLS12Record.ReadPlain(Content,Size,Kind,Epoch,Number,Consumed,SizeOf(Content),
+                                      Data^[Position],RecordSize);
+   end else if (Epoch=EpochLegacy) and (fState>=TRNLDTLSServerState.AwaitingFinished) then begin
+    Valid:=TRNLDTLS12Record.Unprotect(Content,Size,Kind,Number,Consumed,SizeOf(Content),
+                                      fRead12,Epoch,fWindows[Epoch],Data^[Position],RecordSize);
+   end else begin
+    Valid:=false;
+   end;
+   inc(Position,RecordSize);
+   if not Valid then begin
+    continue;
+   end;
+  end;
+
+  // Unprotected records can neither close the connection nor deliver application bytes.
+  case Kind of
+   TRNLDTLSRecord.CONTENT_TYPE_ACK:begin
+    if Epoch=EpochHandshake then begin
+     HandleACK(Content,Size);
+    end;
+   end;
+   TRNLDTLSRecord.CONTENT_TYPE_HANDSHAKE:begin
+    HandleHandshake(Epoch,Number,Content,Size,aNow);
+   end;
+   TRNLDTLS12Record.CONTENT_TYPE_CHANGE_CIPHER_SPEC:begin
+    if (Epoch=0) and (fState=TRNLDTLSServerState.AwaitingChangeCipherSpec) and
+       (Size=1) and (Content[0]=1) then begin
+     fState:=TRNLDTLSServerState.AwaitingFinished;
+    end;
+   end;
+   TRNLDTLSRecord.CONTENT_TYPE_APPLICATION_DATA:begin
+    if (fState=TRNLDTLSServerState.Established) and (Epoch=ApplicationEpoch) then begin
+     fIncoming.Push(Content,Size);
+    end;
+   end;
+   TRNLDTLSRecord.CONTENT_TYPE_ALERT:begin
+    if (Size=2) and (Epoch>0) and
+       ((fState<>TRNLDTLSServerState.Established) or (Epoch=ApplicationEpoch)) then begin
+     if Content[1]=0 then begin
+      Close;
+     end else begin
+      fState:=TRNLDTLSServerState.Failed;
+     end;
+    end;
+   end;
+  end;
+ end;
+end;
+
 function TRNLDTLS13Client.Send(const aData;const aDataSize:TRNLSizeInt):boolean;
 var Datagram:array[0..MaximumDatagramSize-1] of TRNLUInt8;
     DatagramSize:TRNLSizeUInt;
@@ -31045,28 +32142,24 @@ begin
  if fPendingACK.Count=0 then begin
   exit;
  end;
+ // A large fragmented flight may arrive before the caller drains any ACKs. One slot always
+ // remains available for the next client flight, which implicitly acknowledges its predecessor.
+ if (fCountOutgoing>=MaximumQueuedDatagrams-1) or (fState=RNL_DTLS13_CLIENT_STATE_ESTABLISHED) then begin
+  fPendingACK.Initialize;
+  exit;
+ end;
  if not fPendingACK.Write_(Body[0],BodySize,SizeOf(Body)) then begin
   fPendingACK.Initialize;
   exit;
  end;
 
- // An ACK carries its own content type and is never a handshake message, so it goes out on its
- // own and never joins a flight
- if fSendEpoch=EpochInitial then begin
-  if TRNLDTLS12Record.WritePlain(Datagram[0],DatagramSize,SizeOf(Datagram),
-                                 0,fSendSequenceNumbers[EpochInitial],
-                                 TRNLDTLSRecord.CONTENT_TYPE_ACK,Body[0],BodySize) then begin
-   inc(fSendSequenceNumbers[EpochInitial]);
-   QueueOutgoing(Datagram[0],TRNLSizeInt(DatagramSize));
-  end;
- end else begin
-  if TRNLDTLSRecord.Protect(Datagram[0],DatagramSize,SizeOf(Datagram),
-                            fClientHandshakeKeys,EpochHandshake,
-                            fSendSequenceNumbers[EpochHandshake],
-                            TRNLDTLSRecord.CONTENT_TYPE_ACK,Body[0],BodySize) then begin
-   inc(fSendSequenceNumbers[EpochHandshake]);
-   QueueOutgoing(Datagram[0],TRNLSizeInt(DatagramSize));
-  end;
+ // Only the protected server flight needs explicit partial acknowledgments.
+ if TRNLDTLSRecord.Protect(Datagram[0],DatagramSize,SizeOf(Datagram),
+                           fClientHandshakeKeys,EpochHandshake,
+                           fSendSequenceNumbers[EpochHandshake],
+                           TRNLDTLSRecord.CONTENT_TYPE_ACK,Body[0],BodySize) then begin
+  inc(fSendSequenceNumbers[EpochHandshake]);
+  QueueOutgoing(Datagram[0],TRNLSizeInt(DatagramSize));
  end;
 
  fPendingACK.Initialize;
@@ -31089,6 +32182,7 @@ end;
 function TRNLDTLS13Client.HandleServerHello(const aBody;const aBodySize:TRNLSizeInt;
                                             const aNow:TRNLTime):boolean;
 var ServerHello:TRNLDTLS13ServerHello;
+    Hash:TRNLSHA256Hash;
     Shared:array[0..TRNLP256.ElementSize-1] of TRNLUInt8;
     SharedKey:TRNLKey;
 begin
@@ -31097,16 +32191,6 @@ begin
 
  if not ServerHello.Parse(aBody,aBodySize) then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
-  exit;
- end;
-
- // A HelloRetryRequest asks for a group. This client already sent a share for both groups it
- // supports, so a retry can only name one of two things: a group it was given - which RFC 8446
- // section 4.1.4 forbids the server from asking for and requires the client to abort over - or a
- // group this client cannot do. Either way there is nothing to retry with, and the sixty five
- // bytes of the second share are what buys that.
- if ServerHello.IsHelloRetryRequest then begin
-  Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
   exit;
  end;
 
@@ -31122,11 +32206,27 @@ begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
   exit;
  end;
- if ServerHello.LegacyCompressionMethod<>0 then begin
+ if (ServerHello.LegacyCompressionMethod<>0) or (ServerHello.LegacySessionIDEchoSize<>0) then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
   exit;
  end;
- if not ServerHello.HasKeyShare then begin
+
+ // Both supported groups already have shares. A single address validation retry is legal.
+ if ServerHello.IsHelloRetryRequest then begin
+  if (fExpectedReceiveMessageSequence<>1) or ServerHello.HasKeyShare or (not ServerHello.HasCookie) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_UNSUPPORTED_CURVE,ALERT_ILLEGAL_PARAMETER);
+   exit;
+  end;
+  fTranscript.Snapshot(Hash);
+  fTranscript.InitializeWithMessageHash(Hash,SizeOf(Hash));
+  fTranscript.AddMessage(TYPE_SERVER_HELLO,aBody,aBodySize);
+  if not BuildClientHello(aNow,ServerHello.Cookie[0],ServerHello.CookieSize) then begin
+   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
+  end;
+  exit;
+ end;
+ fTranscript.AddMessage(TYPE_SERVER_HELLO,aBody,aBodySize);
+ if (not ServerHello.HasKeyShare) or ServerHello.HasCookie then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_ILLEGAL_PARAMETER);
   exit;
  end;
@@ -31172,6 +32272,7 @@ begin
 
  // From here the server writes in epoch two, and so does this client for the rest of the handshake
  fReceiveEpoch:=EpochHandshake;
+ fSendEpoch:=EpochHandshake;
  fReplayWindows[EpochHandshake].Initialize;
 
  result:=true;
@@ -31329,7 +32430,7 @@ begin
                                                 fKeySchedule.ServerHandshakeTrafficSecret,
                                                 TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),
                                                 fTranscriptBeforeServerFinished,
-                                                TRNLSizeUInt(SizeOf(TRNLSHA256Hash))) then begin
+                                                TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),true) then begin
   Fail(RNL_DTLS12_CLIENT_FAILURE_INTERNAL,ALERT_INTERNAL_ERROR);
   exit;
  end;
@@ -31364,12 +32465,13 @@ begin
  if not TRNLDTLS13KeySchedule.ComputeVerifyData(TRNLSHA256.Descriptor,VerifyData,
                                                 fKeySchedule.ClientHandshakeTrafficSecret,
                                                 TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),
-                                                Hash,TRNLSizeUInt(SizeOf(TRNLSHA256Hash))) then begin
+                                                Hash,TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),true) then begin
   exit;
  end;
 
  BeginFlight;
  // Still in epoch two: the client Finished is the last thing the handshake keys carry
+ fFirstFinishedNumber:=fSendSequenceNumbers[EpochHandshake];
  if not AppendHandshakeMessage(TYPE_FINISHED,VerifyData,SizeOf(VerifyData),
                                EpochHandshake) then begin
   exit;
@@ -31398,7 +32500,6 @@ begin
    Fail(RNL_DTLS12_CLIENT_FAILURE_UNEXPECTED_MESSAGE,ALERT_UNEXPECTED_MESSAGE);
    exit;
   end;
-  fTranscript.AddMessage(MessageType,Body^[0],BodySize);
   if not HandleServerHello(Body^[0],BodySize,aNow) then begin
    exit;
   end;
@@ -31465,7 +32566,6 @@ begin
   fSendEpoch:=EpochApplication;
   fReceiveEpoch:=EpochApplication;
   fReplayWindows[EpochApplication].Initialize;
-  fFlightPending:=false;
   fState:=RNL_DTLS13_CLIENT_STATE_ESTABLISHED;
 
  end else if MessageType=TYPE_CERTIFICATE_REQUEST then begin
@@ -31529,8 +32629,9 @@ begin
  until not Progress;
 end;
 
-procedure TRNLDTLS13Client.HandleHandshakeFragments(const aContent;const aContentSize:TRNLSizeInt;
-                                                    const aNow:TRNLTime);
+// Only records whose fragments were processed or retained can be acknowledged.
+function TRNLDTLS13Client.HandleHandshakeFragments(const aContent;const aContentSize:TRNLSizeInt;
+                                                   const aEpoch:TRNLUInt64;const aNow:TRNLTime):boolean;
 var Content:PRNLUInt8Array;
     Position,FragmentSize,ConsumedSize:TRNLSizeInt;
     MessageType:TRNLUInt8;
@@ -31538,6 +32639,7 @@ var Content:PRNLUInt8Array;
     Length_,FragmentOffset,FragmentLength:TRNLSizeInt;
 begin
 
+ result:=false;
  Content:=PRNLUInt8Array(TRNLPointer(@aContent));
  Position:=0;
 
@@ -31545,27 +32647,36 @@ begin
   if not TRNLDTLS12Handshake.ReadHeader(Content^[Position],aContentSize-Position,
                                         MessageType,Length_,MessageSequence,
                                         FragmentOffset,FragmentLength) then begin
-   break;
+   exit;
+  end;
+  if (aEpoch<>fReceiveEpoch) or ((aEpoch=EpochInitial) and
+     ((MessageType<>TYPE_SERVER_HELLO) or (MessageSequence<>fExpectedReceiveMessageSequence))) then begin
+   exit;
   end;
   FragmentSize:=TRNLDTLS12Handshake.HeaderSize+FragmentLength;
   if MessageSequence=fExpectedReceiveMessageSequence then begin
-   if fReassembler.Add(Content^[Position],FragmentSize,ConsumedSize) then begin
-    if fReassembler.Complete then begin
-     HandleMessage(aNow);
-     if fState=RNL_DTLS13_CLIENT_STATE_FAILED then begin
-      exit;
-     end;
-     ReplayDeferredFragments(aNow);
-     if fState=RNL_DTLS13_CLIENT_STATE_FAILED then begin
-      exit;
-     end;
+   if not fReassembler.Add(Content^[Position],FragmentSize,ConsumedSize) then begin
+    exit;
+   end;
+   if fReassembler.Complete then begin
+    HandleMessage(aNow);
+    if fState=RNL_DTLS13_CLIENT_STATE_FAILED then begin
+     exit;
+    end;
+    ReplayDeferredFragments(aNow);
+    if fState=RNL_DTLS13_CLIENT_STATE_FAILED then begin
+     exit;
     end;
    end;
   end else if MessageSequence>fExpectedReceiveMessageSequence then begin
+   if (fDeferredSize+FragmentSize)>MaximumDeferredSize then begin
+    exit;
+   end;
    DeferFragment(Content^[Position],FragmentSize);
   end;
   inc(Position,FragmentSize);
  end;
+ result:=aContentSize>0;
 
 end;
 
@@ -31576,6 +32687,7 @@ procedure TRNLDTLS13Client.HandleRecord(const aContentType:TRNLUInt8;
 var Content:PRNLUInt8Array;
     Index:TRNLSizeInt;
     ACK:TRNLDTLS13ACK;
+    Number:TRNLDTLS13ACK.PRecordNumber;
 begin
 
  Content:=PRNLUInt8Array(TRNLPointer(@aContent));
@@ -31589,18 +32701,23 @@ begin
 
  end else if aContentType=TRNLDTLSRecord.CONTENT_TYPE_HANDSHAKE then begin
 
-  // Every handshake record which arrived is worth acknowledging, so that the peer repeats only
-  // what did not
-  fPendingACK.Add(aEpoch,aSequenceNumber);
-  HandleHandshakeFragments(aContent,aContentSize,aNow);
+  if HandleHandshakeFragments(aContent,aContentSize,aEpoch,aNow) and (fReceiveEpoch<>EpochInitial) then begin
+   fPendingACK.Add(aEpoch,aSequenceNumber);
+  end;
 
  end else if aContentType=TRNLDTLSRecord.CONTENT_TYPE_ACK then begin
 
-  // Read and checked, and then nothing is done with it. This client sends flights small enough to
-  // fit one datagram, so there is never a subset of one to repeat - either it arrived or the timer
-  // sends all of it again. Parsing it anyway is what keeps a malformed one from being ignored.
+  // An authenticated ACK for the final flight stops the Finished timer.
   if not ACK.Parse(aContent,aContentSize) then begin
    Fail(RNL_DTLS12_CLIENT_FAILURE_MALFORMED_MESSAGE,ALERT_DECODE_ERROR);
+  end else if aEpoch=EpochApplication then begin
+   for Index:=0 to ACK.Count-1 do begin
+    Number:=@ACK.Numbers[Index];
+    if (Number^.Epoch=EpochHandshake) and (Number^.SequenceNumber>=fFirstFinishedNumber) and
+       (Number^.SequenceNumber<fSendSequenceNumbers[EpochHandshake]) then begin
+     fFlightPending:=false;
+    end;
+   end;
   end;
 
  end else if aContentType=TRNLDTLSRecord.CONTENT_TYPE_APPLICATION_DATA then begin
@@ -31651,7 +32768,8 @@ begin
   // is why the two record layers can share a datagram at all.
   if (Data^[Position] and TRNLDTLSRecord.HEADER_FIXED_MASK)=TRNLDTLSRecord.HEADER_FIXED_BITS then begin
 
-   if TRNLDTLSRecord.Unprotect(fRecordBuffer[0],ContentSize,ContentType,SequenceNumber,
+   if (fReceiveEpoch=EpochHandshake) and
+      TRNLDTLSRecord.Unprotect(fRecordBuffer[0],ContentSize,ContentType,SequenceNumber,
                                ConsumedSize,TRNLSizeUInt(SizeOf(fRecordBuffer)),
                                fServerHandshakeKeys,fReceiveEpoch,
                                fReplayWindows[fReceiveEpoch],
@@ -31689,7 +32807,7 @@ begin
                                  SequenceNumber,ConsumedSize,
                                  TRNLSizeUInt(SizeOf(fRecordBuffer)),
                                  Data^[Position],TRNLSizeUInt(RecordSize)) then begin
-    if PlainEpoch=EpochInitial then begin
+    if (PlainEpoch=EpochInitial) and (fReceiveEpoch=EpochInitial) then begin
      HandleRecord(ContentType,fRecordBuffer[0],TRNLSizeInt(ContentSize),
                   EpochInitial,SequenceNumber,aNow);
     end;
@@ -33382,13 +34500,13 @@ begin
  Nothing:=0;
  result:=TRNLTLS13KeySchedule.ExpandLabel(TRNLSHA256.Descriptor,Key,KeySize,
                                           aTrafficSecret,aTrafficSecretSize,
-                                          'key',Nothing,0) and
+                                          'key',Nothing,0,true) and
          TRNLTLS13KeySchedule.ExpandLabel(TRNLSHA256.Descriptor,IV,IVSize,
                                           aTrafficSecret,aTrafficSecretSize,
-                                          'iv',Nothing,0) and
+                                          'iv',Nothing,0,true) and
          TRNLTLS13KeySchedule.ExpandLabel(TRNLSHA256.Descriptor,SequenceNumberKey,SequenceNumberKeySize,
                                           aTrafficSecret,aTrafficSecretSize,
-                                          'sn',Nothing,0);
+                                          'sn',Nothing,0,true);
  if not result then begin
   Clear;
  end;
@@ -33481,16 +34599,17 @@ begin
  result:=TRNLTLS13KeySchedule.DeriveSecret(Descriptor,aDerived,
                                            aSecret,aSecretSize,
                                            'derived',
-                                           EmptyHash[0],TRNLSizeUInt(Descriptor.HashSize));
+                                           EmptyHash[0],TRNLSizeUInt(Descriptor.HashSize),fDatagram);
  FillChar(Context,SizeOf(Context),#0);
 end;
 
-function TRNLDTLS13KeySchedule.Initialize(const aDescriptor:TRNLHashDescriptor):boolean;
+function TRNLDTLS13KeySchedule.Initialize(const aDescriptor:TRNLHashDescriptor;const aDatagram:boolean):boolean;
 var Zeros:array[0..MaximumSecretSize-1] of TRNLUInt8;
 begin
 
  result:=false;
  FillChar(self,SizeOf(TRNLDTLS13KeySchedule),#0);
+ fDatagram:=aDatagram;
 
  if (not aDescriptor.Valid) or
     (aDescriptor.HashSize<1) or
@@ -33528,11 +34647,11 @@ begin
  result:=TRNLTLS13KeySchedule.DeriveSecret(Descriptor,ClientHandshakeTrafficSecret,
                                            HandshakeSecret,TRNLSizeUInt(Descriptor.HashSize),
                                            'c hs traffic',
-                                           aTranscriptHash,aTranscriptHashSize) and
+                                           aTranscriptHash,aTranscriptHashSize,fDatagram) and
          TRNLTLS13KeySchedule.DeriveSecret(Descriptor,ServerHandshakeTrafficSecret,
                                            HandshakeSecret,TRNLSizeUInt(Descriptor.HashSize),
                                            's hs traffic',
-                                           aTranscriptHash,aTranscriptHashSize);
+                                           aTranscriptHash,aTranscriptHashSize,fDatagram);
 end;
 
 function TRNLDTLS13KeySchedule.DeriveMasterSecret:boolean;
@@ -33554,17 +34673,18 @@ begin
  result:=TRNLTLS13KeySchedule.DeriveSecret(Descriptor,ClientApplicationTrafficSecret,
                                            MasterSecret,TRNLSizeUInt(Descriptor.HashSize),
                                            'c ap traffic',
-                                           aTranscriptHash,aTranscriptHashSize) and
+                                           aTranscriptHash,aTranscriptHashSize,fDatagram) and
          TRNLTLS13KeySchedule.DeriveSecret(Descriptor,ServerApplicationTrafficSecret,
                                            MasterSecret,TRNLSizeUInt(Descriptor.HashSize),
                                            's ap traffic',
-                                           aTranscriptHash,aTranscriptHashSize);
+                                           aTranscriptHash,aTranscriptHashSize,fDatagram);
 end;
 
 class function TRNLDTLS13KeySchedule.DeriveFinishedKey(const aDescriptor:TRNLHashDescriptor;
                                                        out aFinishedKey;
                                                        const aTrafficSecret;
-                                                       const aTrafficSecretSize:TRNLSizeUInt):boolean;
+                                                       const aTrafficSecretSize:TRNLSizeUInt;
+                                                       const aDatagram:boolean):boolean;
 var Nothing:TRNLUInt8;
 begin
  Nothing:=0;
@@ -33573,7 +34693,7 @@ begin
  result:=TRNLTLS13KeySchedule.ExpandLabel(aDescriptor,
                                           aFinishedKey,TRNLSizeUInt(aDescriptor.HashSize),
                                           aTrafficSecret,aTrafficSecretSize,
-                                          'finished',Nothing,0);
+                                          'finished',Nothing,0,aDatagram);
 end;
 
 class function TRNLDTLS13KeySchedule.ComputeVerifyData(const aDescriptor:TRNLHashDescriptor;
@@ -33581,10 +34701,11 @@ class function TRNLDTLS13KeySchedule.ComputeVerifyData(const aDescriptor:TRNLHas
                                                        const aTrafficSecret;
                                                        const aTrafficSecretSize:TRNLSizeUInt;
                                                        const aTranscriptHash;
-                                                       const aTranscriptHashSize:TRNLSizeUInt):boolean;
+                                                       const aTranscriptHashSize:TRNLSizeUInt;
+                                                       const aDatagram:boolean):boolean;
 var FinishedKey:array[0..MaximumSecretSize-1] of TRNLUInt8;
 begin
- result:=DeriveFinishedKey(aDescriptor,FinishedKey[0],aTrafficSecret,aTrafficSecretSize) and
+ result:=DeriveFinishedKey(aDescriptor,FinishedKey[0],aTrafficSecret,aTrafficSecretSize,aDatagram) and
          TRNLHMAC.Process(aDescriptor,aVerifyData,
                           FinishedKey[0],TRNLSizeUInt(aDescriptor.HashSize),
                           aTranscriptHash,aTranscriptHashSize);

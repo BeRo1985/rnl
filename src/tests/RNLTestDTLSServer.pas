@@ -1549,7 +1549,7 @@ begin
  fGroup:=TRNLDTLS13ClientHello.GROUP_X25519;
 
  fTranscript.Initialize;
- fKeySchedule.Initialize(TRNLSHA256.Descriptor);
+ fKeySchedule.Initialize(TRNLSHA256.Descriptor,true);
  fClientHandshakeKeys.Clear;
  fServerHandshakeKeys.Clear;
  fClientApplicationKeys.Clear;
@@ -1993,7 +1993,7 @@ begin
  if not TRNLDTLS13KeySchedule.ComputeVerifyData(TRNLSHA256.Descriptor,VerifyData,
                                                 fKeySchedule.ServerHandshakeTrafficSecret,
                                                 TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),
-                                                Hash,TRNLSizeUInt(SizeOf(Hash))) then begin
+                                                Hash,TRNLSizeUInt(SizeOf(Hash)),true) then begin
   exit;
  end;
  if fBehavior=RNL_TEST_DTLS13_SERVER_WRONG_VERIFY_DATA then begin
@@ -2147,7 +2147,7 @@ begin
  if TRNLDTLS13KeySchedule.ComputeVerifyData(TRNLSHA256.Descriptor,Expected,
                                             fKeySchedule.ClientHandshakeTrafficSecret,
                                             TRNLSizeUInt(SizeOf(TRNLSHA256Hash)),
-                                            Hash,TRNLSizeUInt(SizeOf(Hash))) then begin
+                                            Hash,TRNLSizeUInt(SizeOf(Hash)),true) then begin
   fClientFinishedVerified:=TRNLMemory.SecureIsEqual(Expected,aBody,SizeOf(TRNLSHA256Hash));
  end;
  fSendEpoch:=EpochApplication;

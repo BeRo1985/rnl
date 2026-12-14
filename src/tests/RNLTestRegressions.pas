@@ -6725,6 +6725,265 @@ begin
 
 end;
 
+// The real clients exercise address validation, retransmission and both application directions.
+procedure TestDTLSServer;
+type // Each buffer holds one complete datagram, including its record header.
+     TBuffer=array[0..2047] of TRNLUInt8;
+const // The echo includes a zero byte and bytes outside ASCII.
+      Payload:array[0..4] of TRNLUInt8=
+       (
+        $00,
+        $01,
+        $80,
+        $ff,
+        $02
+       );
+      RandomOffset=TRNLDTLS12Record.HeaderSize+TRNLDTLS12Handshake.HeaderSize+2;
+var Generator:TRNLRandomGenerator;
+    Credentials:TRNLTLS13ServerCredentials;
+    Listener:TRNLDTLSListener;
+    Verification:TRNLDTLSVerification;
+    Peer,Other:TRNLAddress;
+
+ // A new association shares the same listener and certificate as the previous one.
+ procedure Run(const aModern:boolean);
+ var Client12:TRNLDTLS12Client;
+     Client13:TRNLDTLS13Client;
+     Server:TRNLDTLSServer;
+     Datagram,Reply,Received:TBuffer;
+     Size,ReplySize,ReceivedSize,RecordIndex,CookieEnd:TRNLSizeInt;
+     PlainSize:TRNLSizeUInt;
+     ModernOnly:TRNLDTLSListener;
+     Sent:boolean;
+     Now_:TRNLTime;
+
+  // Each client is driven by the same synthetic clock.
+  function NextDatagram:boolean;
+  begin
+   if aModern then begin
+    result:=Client13.PopOutgoingDatagram(Datagram,Size,SizeOf(Datagram));
+   end else begin
+    result:=Client12.PopOutgoingDatagram(Datagram,Size,SizeOf(Datagram));
+   end;
+  end;
+
+  // A cookie is valid for just one address and one ClientHello.
+  procedure Reject(const aPeer:TRNLAddress;const aNow:TRNLTime);
+  var Unexpected:TRNLDTLSServer;
+  begin
+   Unexpected:=Listener.Accept(aPeer,Datagram,Size,aNow,Reply,ReplySize,SizeOf(Reply));
+   Check((Unexpected=nil) and (ReplySize=0),'Invalid retry receives no answer');
+   Unexpected.Free;
+  end;
+
+  // Datagram loss is simulated by draining a complete flight without delivery.
+  procedure Deliver(const aDrop:boolean);
+  begin
+   while Server.PopOutgoingDatagram(Reply,ReplySize,SizeOf(Reply)) do begin
+    Check(ReplySize<=TRNLDTLSServer.MaximumDatagramSize,'Server flight respects the datagram budget');
+    if not aDrop then begin
+     if aModern then begin
+      Client13.ProcessDatagram(Reply,ReplySize,Now_);
+     end else begin
+      Client12.ProcessDatagram(Reply,ReplySize,Now_);
+     end;
+    end;
+   end;
+  end;
+
+ begin
+  Client12:=nil;
+  Client13:=nil;
+  Server:=nil;
+  Now_:=100;
+  try
+   if aModern then begin
+    Client13:=TRNLDTLS13Client.Create(Generator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification);
+    Client13.Start(Now_);
+   end else begin
+    Client12:=TRNLDTLS12Client.Create(Generator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification);
+    Client12.Start(Now_);
+   end;
+
+   // There is no association until a valid second ClientHello arrives.
+   if not Check(NextDatagram,'ClientHello sent') then begin
+    exit;
+   end;
+   if not aModern then begin
+    ModernOnly:=TRNLDTLSListener.Create(Generator,Credentials,false);
+    try
+     Server:=ModernOnly.Accept(Peer,Datagram,Size,Now_,Reply,ReplySize,SizeOf(Reply));
+     if not Check((Server=nil) and (ReplySize=0),'DTLS 1.3 only listener ignores DTLS 1.2') then begin
+      exit;
+     end;
+    finally
+     ModernOnly.Free;
+    end;
+   end;
+   Server:=Listener.Accept(Peer,Datagram,Size,Now_,Reply,ReplySize,SizeOf(Reply));
+   if not Check((Server=nil) and (ReplySize>0) and (ReplySize<=3*Size),'Stateless cookie challenge') then begin
+    exit;
+   end;
+   if aModern then begin
+    Client13.ProcessDatagram(Reply,ReplySize,Now_);
+   end else begin
+    Client12.ProcessDatagram(Reply,ReplySize,Now_);
+   end;
+   if not Check(NextDatagram,'ClientHello repeated with cookie') then begin
+    exit;
+   end;
+   Reject(Other,Now_);
+   Reject(Peer,60200);
+
+   // The cookie ends the modern offer. The legacy one follows an empty session ID.
+   if aModern then begin
+    CookieEnd:=Size-1;
+   end else begin
+    CookieEnd:=RandomOffset+TRNLDTLS12ClientHello.RandomSize+1+TRNLDTLS12ClientHello.MaximumCookieSize;
+   end;
+   Datagram[CookieEnd]:=Datagram[CookieEnd] xor 1;
+   Reject(Peer,Now_);
+   Datagram[CookieEnd]:=Datagram[CookieEnd] xor 1;
+   Datagram[RandomOffset]:=Datagram[RandomOffset] xor 1;
+   Reject(Peer,Now_);
+   Datagram[RandomOffset]:=Datagram[RandomOffset] xor 1;
+   dec(Size);
+   Reject(Peer,Now_);
+   inc(Size);
+   Server:=Listener.Accept(Peer,Datagram,Size,Now_,Reply,ReplySize,SizeOf(Reply));
+   if not Check(assigned(Server) and (ReplySize=0),'Verified ClientHello creates a server') then begin
+    exit;
+   end;
+   Check(Server.ServerName=RNL_TEST_CERTIFICATE_HOST_NAME,'Server sees the requested name');
+   Check(not Server.Send(Payload,SizeOf(Payload)),'Application data waits for Finished');
+
+   // The server repeats its lost certificate flight under fresh record numbers.
+   Deliver(true);
+   Server.Update(1099);
+   Check(not Server.PopOutgoingDatagram(Reply,ReplySize,SizeOf(Reply)),'No early retransmission');
+   Now_:=1100;
+   Server.Update(Now_);
+   if aModern then begin
+    // Missing EncryptedExtensions leaves the remaining records buffered and acknowledged.
+    RecordIndex:=0;
+    while Server.PopOutgoingDatagram(Reply,ReplySize,SizeOf(Reply)) do begin
+     inc(RecordIndex);
+     if RecordIndex<>2 then begin
+      Client13.ProcessDatagram(Reply,ReplySize,Now_);
+      while NextDatagram do begin
+       Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+      end;
+     end;
+    end;
+    Now_:=3100;
+    Server.Update(Now_);
+    if not Check(Server.PopOutgoingDatagram(Reply,ReplySize,SizeOf(Reply)),'Missing record repeated') then begin
+     exit;
+    end;
+    Client13.ProcessDatagram(Reply,ReplySize,Now_);
+    Check(not Server.PopOutgoingDatagram(Reply,ReplySize,SizeOf(Reply)),'Acknowledged records omitted');
+   end;
+   Deliver(false);
+   while NextDatagram do begin
+    Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   end;
+   if not Check(Server.State=TRNLDTLSServerState.Established,'Server verified client Finished') then begin
+    exit;
+   end;
+
+   // Losing the final ACK or CCS and Finished must not strand the client.
+   Deliver(true);
+   Now_:=TRNLUInt64(Now_)+1000;
+   if aModern then begin
+    Client13.Update(Now_);
+   end else begin
+    Client12.Update(Now_);
+   end;
+   if not Check(NextDatagram,'Client repeats its final flight') then begin
+    exit;
+   end;
+   Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   while NextDatagram do begin
+    Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   end;
+   Deliver(false);
+   if aModern then begin
+    Client13.Update(10000);
+    Check(not NextDatagram,'Authenticated ACK cancels the client timer');
+    Sent:=Client13.Send(Payload,SizeOf(Payload));
+   end else begin
+    Sent:=Client12.Send(Payload,SizeOf(Payload));
+   end;
+   if not Check(Sent and NextDatagram,'Client writes protected data') then begin
+    exit;
+   end;
+
+   // A plaintext record never delivers application data after the handshake.
+   Check(TRNLDTLS12Record.WritePlain(Reply,PlainSize,SizeOf(Reply),0,100,
+                                     TRNLDTLSRecord.CONTENT_TYPE_APPLICATION_DATA,Payload,SizeOf(Payload)),
+         'Plaintext fixture fits');
+   Server.ProcessDatagram(Peer,Reply,PlainSize,Now_);
+   if aModern then begin
+    Client13.ProcessDatagram(Reply,PlainSize,Now_);
+    Check(not Client13.PopApplicationData(Received,ReceivedSize,SizeOf(Received)),'Client ignores plaintext');
+   end;
+
+   // Wrong peer, failed authentication and duplicates cannot consume a valid record.
+   Server.ProcessDatagram(Other,Datagram,Size,Now_);
+   Datagram[Size-1]:=Datagram[Size-1] xor 1;
+   Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   Check(not Server.PopApplicationData(Received,ReceivedSize,SizeOf(Received)),'Bad records discarded');
+   Datagram[Size-1]:=Datagram[Size-1] xor 1;
+   Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   Server.ProcessDatagram(Peer,Datagram,Size,Now_);
+   Check(not Server.PopApplicationData(Received,ReceivedSize,1),'Short buffer leaves data queued');
+   Check(Server.PopApplicationData(Received,ReceivedSize,SizeOf(Received)) and
+         (ReceivedSize=SizeOf(Payload)) and TRNLMemory.SecureIsEqual(Received,Payload,ReceivedSize),
+         'Server receives the original bytes');
+   Check(not Server.PopApplicationData(Received,ReceivedSize,SizeOf(Received)),'Replay discarded');
+
+   // The response uses independent keys and a separate sequence space.
+   Check(not Server.Send(Received,TRNLDTLSServer.MaximumApplicationSize+1),'Oversized response rejected');
+   Check(Server.Send(Payload,SizeOf(Payload)),'Server writes protected data');
+   Deliver(false);
+   if aModern then begin
+    Sent:=Client13.PopApplicationData(Received,ReceivedSize,SizeOf(Received));
+   end else begin
+    Sent:=Client12.PopApplicationData(Received,ReceivedSize,SizeOf(Received));
+   end;
+   Check(Sent and (ReceivedSize=SizeOf(Payload)) and TRNLMemory.SecureIsEqual(Received,Payload,ReceivedSize),
+         'Client receives the original bytes');
+   Server.Close;
+   Check(not Server.Send(Payload,SizeOf(Payload)),'Closed server cannot send');
+  finally
+   Server.Free;
+   Client13.Free;
+   Client12.Free;
+  end;
+ end;
+
+begin
+ TestBegin('DTLS 1.2 and 1.3 servers validate cookies and recover from lost flights');
+ Generator:=TRNLRandomGenerator.Create;
+ Credentials:=nil;
+ Listener:=nil;
+ try
+  Peer:=TRNLAddress.CreateFromString('127.0.0.1:4141');
+  Other:=Peer;
+  inc(Other.Port);
+  TLS13ChainVerification(Verification);
+  Credentials:=TestServerCredentials;
+  Listener:=TRNLDTLSListener.Create(Generator,Credentials);
+  Run(false);
+  Run(true);
+ finally
+  Listener.Free;
+  Credentials.Free;
+  Generator.Free;
+  TestEnd;
+ end;
+end;
+
 // Both real stream endpoints exchange the generated test chain, traffic updates and application data.
 procedure TestTLS13Server;
 const // A payload large enough to cross several record boundaries.
@@ -13332,6 +13591,7 @@ begin
  TestDTLSHandshakeRefusesEveryBrokenServer;
  TestDTLS13HandshakeCompletesAgainstEveryHonestServer;
  TestDTLS13HandshakeRefusesEveryBrokenServer;
+ TestDTLSServer;
  TestTLS13HandshakeCompletesAgainstEveryHonestServer;
  TestTLS13HandshakeRefusesEveryBrokenServer;
  TestTLS13Server;

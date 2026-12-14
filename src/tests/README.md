@@ -66,6 +66,21 @@ temporary directory, generates P-256 and P-384 credentials and verifies requests
 It covers all three cipher suites, both key exchange groups, a retry, clients without SNI or ALPN,
 and refusal of TLS 1.2, incompatible signatures and an HTTP/2-only offer.
 
+## DTLS server tests
+
+The normal runner connects both RNL DTLS clients to `TRNLDTLSListener` and `TRNLDTLSServer` with
+a simulated clock. It changes the peer and ClientHello, corrupts and expires cookies, drops the
+server flight and the final reply, and checks selective recovery of a lost DTLS 1.3 record.
+It also tests both application directions, short receive buffers, forged plaintext, authentication
+failures, replay protection and the option to disable DTLS 1.2.
+
+Run `bash src/tests/dtls.sh` from the repository root for an independent UDP loopback test.
+It needs Bash, FreePascal, OpenSSL and GNU timeout. The script creates temporary P-256 and
+P-384 certificates, checks the cookie exchange, verifies the server name and reads the encrypted
+echo. The P-384 certificate exceeds the datagram budget so the client must reassemble it.
+The script tests DTLS 1.2 and, when `openssl s_client` offers `-dtls1_3`, DTLS 1.3 with both
+X25519 and P-256 key shares.
+
 ## Why there is a fault injector
 
 `TRNLNetworkInterferenceSimulator` simulates everything which can happen to a packet on its
@@ -170,11 +185,8 @@ retransmission happen at the millisecond it was due — none of which can be arr
 socket. Twenty-one behaviors for 1.2 and twenty for 1.3, and every one of them exists because there is
 a check in the client which it, and nothing else in the suite, makes fail.
 
-Two things about them are not anchors and should not be read as any. Their key schedule, record
-protection and transcript run on RNL's own code, so a handshake completing proves the two sides agree
-and nothing about whether they agree with anybody else — what settles that are the captured vectors in
-`RNL.pas`, which came from a handshake a real coturn accepted. And their ECDSA signing is built on RNL's
-own field arithmetic, which RNL itself never signs with, so it is held to the RFC 6979 vector instead.
+Both stubs use RNL's key schedule, record protection and transcript. Independent checks come from
+captured coturn vectors, the RFC 6979 signature vectors and the OpenSSL loopback test above.
 
 ## The terminator, and why it is not a fourth server
 
