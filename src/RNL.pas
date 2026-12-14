@@ -2002,7 +2002,7 @@ type PRNLVersion=^TRNLVersion;
                TRNLUInt8(Ord('1')),TRNLUInt8(Ord('3')),TRNLUInt8(Ord(' '))
               );
              // RFC 9147 section 5.9 separates the datagram and stream key schedules.
-             DatagramPrefix:array[0..SizeOf(LabelPrefix)-1] of TRNLUInt8=
+             DatagramPrefix:array[0..5] of TRNLUInt8=
               (
                $64,
                $74,
@@ -4612,6 +4612,10 @@ type PRNLVersion=^TRNLVersion;
        fCredentials:TRNLTLS13ServerCredentials;
        fGroup:TRNLUInt16;
        fRetryHash:TRNLSHA256Hash;
+       // Local accessors keep the base fields private without Delphi W1045 on inherited fields.
+       function GetState:TRNLTLS13Phase; inline;
+       function GetServerName:TRNLRawByteString; inline;
+       function GetHelloRetried:boolean; inline;
        // The client's offers select a cipher suite, a share and an optional application protocol.
        procedure HandleClientHello(const aMessage;const aMessageSize:TRNLSizeInt;
                                    const aBody;const aBodySize:TRNLSizeInt);
@@ -4635,10 +4639,10 @@ type PRNLVersion=^TRNLVersion;
        destructor Destroy; override;
        // No bytes are sent until the peer presents a ClientHello.
        procedure Start; override;
-       property State:TRNLTLS13Phase read fPhase;
-       property ServerName:TRNLRawByteString read fServerName;
+       property State:TRNLTLS13Phase read GetState;
+       property ServerName:TRNLRawByteString read GetServerName;
        property Group:TRNLUInt16 read fGroup;
-       property HelloRetried:boolean read fHelloRetried;
+       property HelloRetried:boolean read GetHelloRetried;
      end;
 
      PRNLBLAKE2BHash=^TRNLBLAKE2BHash;
@@ -30960,6 +30964,24 @@ begin
  inherited Destroy;
 end;
 
+// The server state follows the shared connection phase directly.
+function TRNLTLS13Server.GetState:TRNLTLS13Phase;
+begin
+ result:=fPhase;
+end;
+
+// The requested SNI name is empty when the client omitted the extension.
+function TRNLTLS13Server.GetServerName:TRNLRawByteString;
+begin
+ result:=fServerName;
+end;
+
+// Whether the server requested a second ClientHello.
+function TRNLTLS13Server.GetHelloRetried:boolean;
+begin
+ result:=fHelloRetried;
+end;
+
 // The first record must come from the client.
 procedure TRNLTLS13Server.Start;
 begin
@@ -32070,7 +32092,8 @@ begin
     Valid:=TRNLDTLS12Record.Unprotect(Content,Size,Kind,Number,Consumed,SizeOf(Content),
                                       fRead12,Epoch,fWindows[Epoch],Data^[Position],RecordSize);
    end else begin
-    Valid:=false;
+    inc(Position,RecordSize);
+    continue;
    end;
    inc(Position,RecordSize);
    if not Valid then begin
