@@ -41,6 +41,21 @@ Both builds must produce the same number of tests and the same number of checks.
 check count means some assertion sits inside a polling loop and is therefore counted a
 timing dependent number of times, which is a defect in the test, not a platform difference.
 
+### Steamworks and UDP on one host
+
+Run `bash steam.sh` from `src/tests` on Linux with Free Pascal and a C11 compiler.
+It builds `steam_mock.c` as a temporary shared library and runs `RNLSteamTests.dpr`.
+The mock supplies two identities through the dynamically loaded flat API. The test checks
+client ownership, admission and revocation, port isolation, message release, service interrupts
+and reliable echoes between a composite host and simultaneous Steam, IPv4 and IPv6 clients.
+It also verifies that a primary network cannot supply packets claiming a virtual Steam address.
+The host uses a real dual-stack socket. No Steam account, SDK or public relay is involved.
+
+For Delphi, build `steam_mock.c` as a DLL for each target, for example with
+`x86_64-w64-mingw32-gcc -shared -o mock64.dll steam_mock.c` for Win64.
+Build `RNLSteamTests.dpr` with the same compiler options as the test runner above
+and pass the matching mock DLL path as its only argument.
+
 ## What is in here
 
 | Unit | Purpose |

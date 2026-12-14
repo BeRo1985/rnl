@@ -34,6 +34,7 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
        - Android (with FreePascal and Delphi)
        - Darwin (MacOS(X) and iOS) (with FreePascal and Delphi)
    - UDP-based protocol
+   - [Optional Steamworks transport and mixed UDP/Steam hosts](#steamworks-and-udp) in RNL.pas
    - Sequencing
    - Channels
        - With following possible free configurable channel types: 
@@ -355,6 +356,62 @@ Already assigned reliable sequence numbers remain committed. Unreliable channels
 blocks waiting for pacing. `ReplacedMessages` counts retired payloads. An unreliable message's
 age starts when it is enqueued, including time before the next service call. The channel inherits
 the host limit by default. Set zero for no expiration or `High(TRNLUInt32)` to inherit again.
+
+## Steamworks and UDP
+
+`TRNLSteamNetwork` carries complete RNL datagrams over the Steamworks client API.
+`TRNLCompositeNetwork` lets Steam and native UDP peers join **one** `TRNLHost`. Both paths
+use the same handshake, peer events, channels, scheduling and encryption. Ordinary UDP packets
+keep their existing format. The Steam path requires an RNL endpoint on both sides.
+
+The following server setup assumes that the game already initialized Steam and runs its callback
+loop. `GuestSteamID` is a 64-bit user ID obtained from an approved lobby member.
+
+```pascal
+UDP:=TRNLRealNetwork.Create(Instance);
+Steam:=TRNLSteamNetwork.Create(Instance);
+Steam.AllowPeer(GuestSteamID);
+Network:=TRNLCompositeNetwork.Create(Instance,UDP,Steam);
+Host:=TRNLHost.Create(Instance,Network);
+Host.Address^.Port:=23000;
+Host.Start(RNL_HOST_ADDRESS_FAMILY_WORK_MODE_AUTOMATIC);
+```
+
+For a Steam-only client, pass the Steam network directly to the host. A native client continues
+to connect to the server's IP address and UDP port.
+
+```pascal
+Steam:=TRNLSteamNetwork.Create(Instance);
+Steam.AllowPeer(OwnerSteamID);
+Host:=TRNLHost.Create(Instance,Steam);
+Host.Start;
+Host.Connect(TRNLSteamNetwork.AddressFor(OwnerSteamID,23000),1);
+```
+
+* **Lifetime.** Free the host first, then the composite, then its two borrowed networks, then the
+  instance. Use a single Steam network per client on the service thread. An existing Steam client
+  retains ownership of callbacks and shutdown. Free the network before the game shuts Steam down.
+* **Loading.** Only the Steam network constructor loads the runtime. It looks next to the executable
+  for `steam_api64.dll`, `steam_api.dll`, `libsteam_api.so` or `libsteam_api.dylib`. Pass a trusted
+  absolute path as the second argument for another location. RNL uses the flat API with networking
+  messages v002 and sockets v012. Builds need no Steam SDK headers, Pascal bindings or import library.
+  To let RNL initialize a standalone client, use `TRNLSteamNetwork.Create(Instance,'',true)` and
+  call `Steam.RunCallbacks` regularly from the main loop. Only the owner shuts the client down.
+* **Errors.** Catch `ERNLSteamNetwork` at construction to offer UDP-only play when the runtime or
+  client is unavailable. `ERNLException` is the common base of `ERNL`, `ERNLRealNetwork` and
+  `ERNLSteamNetwork`. Existing handlers for `ERNL` retain their former scope.
+* **Admission.** Call `AllowPeer` on both sides before connecting. The network periodically accepts
+  sessions for those IDs and filters traffic even on existing sessions. Call `RemovePeer` on leave
+  and disconnect the RNL peer. The application owns lobby policy. `Steam.LocalSteamID` identifies
+  the local user. `TRNLSteamNetwork.SteamIDOf(Peer.Address^)` returns zero for IP peers.
+* **Routing.** The composite reserves `fd72:6e6c:7374:6561::/64` for virtual addresses. Keep the
+  IPv6 socket enabled and bind the wildcard address. Use automatic dual stack for a shared ephemeral
+  port, or set a fixed port when opening separate IPv4 and IPv6 sockets. Each virtual port has one
+  consumer. The composite delegates DNS and IP candidate gathering to its primary network.
+* **Framing.** Each [Steam message](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages)
+  uses destination channel `$524e0000 + port`. Two big-endian bytes give the source port, followed
+  by one RNL datagram. The sender ID comes from Steam. Unreliable delivery with Nagle disabled
+  leaves retransmission and ordering to RNL. The game should reserve these channels for RNL.
 
 ## Application payloads
 

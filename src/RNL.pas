@@ -862,7 +862,11 @@ const RNL_PROTOCOL_VERSION_MAJOR=1;
 type PRNLVersion=^TRNLVersion;
      TRNLVersion=TRNLUInt32;
 
-     ERNL=class(Exception);
+     // All RNL exceptions share this base, including the individual network backends.
+     ERNLException=class(Exception);
+
+     // The original exception class retains its name and its existing descendants.
+     ERNL=class(ERNLException);
 
      ERNLNetwork=class(ERNL);
 
@@ -6777,7 +6781,154 @@ type PRNLVersion=^TRNLVersion;
        property Instance:TRNLInstance read fInstance;
      end;
 
-     ERNLRealNetwork=class(Exception);
+     // A load failure only affects applications which explicitly select the Steam transport.
+     ERNLSteamNetwork=class(ERNLException);
+
+     // Each virtual port has a separate Steam message channel. The native API stays private
+     // so a program using ordinary sockets needs neither a Steam unit nor an import library.
+     TRNLSteamNetwork=class(TRNLNetwork)
+      private
+       // The flat API owns each incoming message until Release returns it.
+       const IdentitySize=136;
+       // The flat API provides accessors for the opaque SteamNetworkingIdentity.
+       type TIdentity=array[0..IdentitySize-1] of TRNLUInt8;
+            // Only the stable prefix of SteamNetworkingMessage_t is read.
+            TMessage=packed record
+             Data:pointer;
+             Size:TRNLInt32;
+             Connection:TRNLUInt32;
+             Peer:TIdentity;
+            end;
+            PMessage=^TMessage;
+            // All symbols come from the same reference to the application library.
+            TAPI=record
+             Handle:TRNLPtrUInt;
+             OwnsClient:boolean;
+             Messages:pointer;
+             GetUser:function:TRNLInt32; cdecl;
+             InitFlat:function(aError:pointer):TRNLInt32; cdecl;
+             Shutdown:procedure; cdecl;
+             Callbacks:procedure; cdecl;
+             GetMessages:function:pointer; cdecl;
+             GetSockets:function:pointer; cdecl;
+             GetIdentity:function(aSockets,aIdentity:pointer):boolean; cdecl;
+             SetID:procedure(aIdentity:pointer;aID:TRNLUInt64); cdecl;
+             GetID:function(aIdentity:pointer):TRNLUInt64; cdecl;
+             Accept:function(aMessages,aIdentity:pointer):boolean; cdecl;
+             SendMessage:function(aMessages,aIdentity,aData:pointer;aSize:TRNLUInt32;
+                                  aFlags,aChannel:TRNLInt32):TRNLInt32; cdecl;
+             ReceiveMessages:function(aMessages:pointer;aChannel:TRNLInt32;out aMessage:PMessage;
+                                      aCount:TRNLInt32):TRNLInt32; cdecl;
+             Release:procedure(aMessage:PMessage); cdecl;
+             procedure Resolve(var aSymbol;const aName:AnsiString);
+             procedure Load(const aLibraryName:TRNLString;const aInitializeSteam:boolean);
+             procedure Unload;
+            end;
+            // A datagram fills at most one RNL receive buffer.
+            TPayload=array[0..RNL_MAXIMUM_MTU-1] of TRNLUInt8;
+            // Each bound port can look ahead by one datagram while waiting for input.
+            TEndpoint=record
+             Active:boolean;
+             Port:TRNLUInt16;
+             Sender:TRNLAddress;
+             Size:TRNLSizeInt;
+             Data:TPayload;
+            end;
+            PEndpoint=^TEndpoint;
+            TEndpoints=array of TEndpoint;
+            // Admission applies even when the game already has an open session on another channel.
+            TSteamIDs=array of TRNLUInt64;
+       var fAPI:TAPI;
+           fLocalSteamID:TRNLUInt64;
+           fEndpoints:TEndpoints;
+           fNextPort:TRNLUInt16;
+           fAllowed:TSteamIDs;
+           fCountAllowed:TRNLSizeInt;
+           fNextAccept:TRNLTime;
+       function FindPeer(const aSteamID:TRNLUInt64):TRNLSizeInt;
+       procedure AcceptSessions;
+       function Endpoint(const aSocket:TRNLSocket):PEndpoint;
+       function PortInUse(const aPort:TRNLUInt16):boolean;
+       function Poll(const aEndpoint:PEndpoint):boolean;
+      public
+       constructor Create(const aInstance:TRNLInstance); overload; override;
+       constructor Create(const aInstance:TRNLInstance;const aLibraryName:TRNLString;
+                          const aInitializeSteam:boolean=false); reintroduce; overload;
+       destructor Destroy; override;
+       procedure RunCallbacks;
+       procedure AllowPeer(const aSteamID:TRNLUInt64);
+       procedure RemovePeer(const aSteamID:TRNLUInt64);
+       class function AddressFor(const aSteamID:TRNLUInt64;const aPort:TRNLUInt16):TRNLAddress; static;
+       class function IsSteamAddress(const aAddress:TRNLAddress):boolean; static;
+       class function SteamIDOf(const aAddress:TRNLAddress):TRNLUInt64; static;
+       function SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket; override;
+       procedure SocketDestroy(const aSocket:TRNLSocket); override;
+       function SocketGetAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress;
+                                 const aFamily:TRNLAddressFamily):boolean; override;
+       function SocketBind(const aSocket:TRNLSocket;const aAddress:PRNLAddress;
+                           const aFamily:TRNLAddressFamily):boolean; override;
+       function SocketWait(const aSockets:array of TRNLSocket;var aConditions:TRNLSocketWaitConditions;
+                           const aTimeout:TRNLInt64;const aEvent:TRNLNetworkEvent=nil):boolean; override;
+       function Send(const aSocket:TRNLSocket;const aAddress:PRNLAddress;const aData;
+                     const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt; override;
+       function Receive(const aSocket:TRNLSocket;const aAddress:PRNLAddress;out aData;
+                        const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt; override;
+       property LocalSteamID:TRNLUInt64 read fLocalSteamID;
+     end;
+
+     // One host shares its port between a datagram network and Steam. Both networks belong
+     // to the caller. The primary network retains its original socket handles and DNS resolver.
+     TRNLCompositeNetwork=class(TRNLNetwork)
+      private
+       // Only an IPv6 socket can carry the virtual addresses.
+       type TBinding=record
+             Primary,Steam:TRNLSocket;
+             SteamFirst:boolean;
+            end;
+            PBinding=^TBinding;
+            TBindings=array of TBinding;
+       var fPrimary:TRNLNetwork;
+           fSteam:TRNLSteamNetwork;
+           fBindings:TBindings;
+           fCountBindings:TRNLSizeInt;
+       function FindBinding(const aSocket:TRNLSocket):PBinding;
+      public
+       constructor Create(const aInstance:TRNLInstance;const aPrimary:TRNLNetwork;
+                          const aSteam:TRNLSteamNetwork); reintroduce;
+       destructor Destroy; override;
+       function AddressSetHost(var aAddress:TRNLAddress;const aName:TRNLRawByteString;
+                               const aFamily:TRNLAddressFamily=RNL_NO_ADDRESS_FAMILY):boolean; override;
+       function AddressGetHost(const aAddress:TRNLAddress;out aName;const aNameLength:TRNLInt32;
+                               const aFlags:TRNLInt32=0):boolean; override;
+       function AddressGetHostIP(const aAddress:TRNLAddress;out aName;const aNameLength:TRNLInt32):boolean; override;
+       function AddressGetPrimaryInterfaceHostIP(var aAddress:TRNLAddress;const aFamily:TRNLAddressFamily;
+                                                 const aInterfaceHostAddressType:TRNLInterfaceHostAddressType=
+                                                       RNL_INTERFACE_HOST_ADDRESS_UNICAST):boolean; override;
+       function AddressGetInterfaceHostIPs(out aAddresses:TRNLHostAddresses;
+                                           const aFamily:TRNLAddressFamily=RNL_NO_ADDRESS_FAMILY;
+                                           const aInterfaceHostAddressType:TRNLInterfaceHostAddressType=
+                                                 RNL_INTERFACE_HOST_ADDRESS_UNICAST):boolean; override;
+       function SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket; override;
+       procedure SocketDestroy(const aSocket:TRNLSocket); override;
+       function SocketGetAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress;
+                                 const aFamily:TRNLAddressFamily):boolean; override;
+       function SocketSetOption(const aSocket:TRNLSocket;const aOption:TRNLSocketOption;
+                                const aValue:TRNLInt32):boolean; override;
+       function SocketGetOption(const aSocket:TRNLSocket;const aOption:TRNLSocketOption;
+                                out aValue:TRNLInt32):boolean; override;
+       function SocketBind(const aSocket:TRNLSocket;const aAddress:PRNLAddress;
+                           const aFamily:TRNLAddressFamily):boolean; override;
+       function SocketWait(const aSockets:array of TRNLSocket;var aConditions:TRNLSocketWaitConditions;
+                           const aTimeout:TRNLInt64;const aEvent:TRNLNetworkEvent=nil):boolean; override;
+       function Send(const aSocket:TRNLSocket;const aAddress:PRNLAddress;const aData;
+                     const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt; override;
+       function Receive(const aSocket:TRNLSocket;const aAddress:PRNLAddress;out aData;
+                        const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt; override;
+       function GetRelayedAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress):boolean; override;
+     end;
+
+     // Operating system errors in the native socket backend.
+     ERNLRealNetwork=class(ERNLException);
 
      TRNLRealNetwork=class(TRNLNetwork)
       private
@@ -9946,6 +10097,12 @@ function RNLSocketSend(const aSocket:TRNLSocket;const aAddress:PRNLAddress;const
 function RNLSocketReceive(const aSocket:TRNLSocket;const aAddress:PRNLAddress;out aData;const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt;
 
 implementation
+
+{$if defined(Posix)}
+uses Posix.Dlfcn;
+{$elseif defined(Unix)}
+uses DynLibs;
+{$ifend}
 
 // How many checks inside the cryptographic self tests came out wrong. They report by writing to the
 // console, which tells a human something but leaves a caller with nothing to act on, and that is
@@ -37859,7 +38016,8 @@ const AF_UNSPEC=0;
       IPPROTO_UDP=17;
       IPPROTO_IPV6=41;
 
-      IPV6_V6ONLY=26;
+      // Winsock uses 27 for the option that enables IPv4 traffic on a dual-stack socket.
+      IPV6_V6ONLY=27;
 
       WSADESCRIPTION_LEN=256;
       WSASYS_STATUS_LEN=128;
@@ -40827,6 +40985,791 @@ end;
 function TRNLNetwork.ReceiveStream(const aSocket:TRNLSocket;out aData;const aDataLength:TRNLSizeInt):TRNLSizeInt;
 begin
  result:=Receive(aSocket,nil,aData,aDataLength,RNL_IPV4);
+end;
+
+// Steam receives on the destination channel. Only the return port precedes the RNL datagram.
+const RNLSteamChannelBase=$524e0000;
+      RNLSteamSendUnreliableNoNagle=1;
+      RNLSteamAutoRestartBrokenSession=32;
+      RNLSteamSuccess=1;
+      RNLSteamAcceptInterval=100;
+      RNLSteamFirstDynamicPort=49152;
+      RNLSteamAddressPrefix=TRNLUInt64($fd726e6c73746561);
+
+// The platform name is resolved only on creation of a Steam network.
+const RNLSteamLibraryName={$if defined(Windows)}
+                           {$ifdef CPU64}'steam_api64.dll'{$else}'steam_api.dll'{$endif}
+                          {$elseif defined(Darwin)}
+                           'libsteam_api.dylib'
+                          {$else}
+                           'libsteam_api.so'
+                          {$ifend};
+
+// Partial APIs fail at load time, before any function can be called.
+procedure TRNLSteamNetwork.TAPI.Resolve(var aSymbol;const aName:AnsiString);
+begin
+{$if defined(Windows)}
+ pointer(aSymbol):=GetProcAddress(Handle,PAnsiChar(aName));
+{$elseif defined(Posix)}
+ pointer(aSymbol):=dlsym(pointer(Handle),PAnsiChar(aName));
+{$else}
+ pointer(aSymbol):=DynLibs.GetProcedureAddress(Handle,PAnsiChar(aName));
+{$ifend}
+ if not assigned(pointer(aSymbol)) then begin
+  raise ERNLSteamNetwork.Create('Missing Steam export '+TRNLString(aName));
+ end;
+end;
+
+// The default path is next to the executable. A game with its own packaging can specify the exact file.
+procedure TRNLSteamNetwork.TAPI.Load(const aLibraryName:TRNLString;const aInitializeSteam:boolean);
+var FileName:TRNLString;
+begin
+ FileName:=aLibraryName;
+ if FileName='' then begin
+  FileName:=ExtractFilePath(ExpandFileName(ParamStr(0)))+RNLSteamLibraryName;
+ end;
+
+ // An explicit path also keeps the working directory out of the default Windows DLL search.
+{$if defined(Windows)}
+ Handle:=LoadLibraryW(PWideChar(WideString(FileName)));
+{$elseif defined(Posix)}
+ Handle:=TRNLPtrUInt(dlopen(PAnsiChar(UTF8String(FileName)),RTLD_NOW));
+{$else}
+ Handle:=DynLibs.LoadLibrary(FileName);
+{$ifend}
+ if Handle=0 then begin
+  raise ERNLSteamNetwork.Create('Cannot load Steam library '+FileName);
+ end;
+
+ // These versioned accessors and the identity helpers belong to the client flat API.
+ Resolve(GetUser,'SteamAPI_GetHSteamUser');
+ Resolve(GetMessages,'SteamAPI_SteamNetworkingMessages_SteamAPI_v002');
+ Resolve(GetSockets,'SteamAPI_SteamNetworkingSockets_SteamAPI_v012');
+ Resolve(GetIdentity,'SteamAPI_ISteamNetworkingSockets_GetIdentity');
+ Resolve(SetID,'SteamAPI_SteamNetworkingIdentity_SetSteamID64');
+ Resolve(GetID,'SteamAPI_SteamNetworkingIdentity_GetSteamID64');
+ Resolve(Accept,'SteamAPI_ISteamNetworkingMessages_AcceptSessionWithUser');
+ Resolve(SendMessage,'SteamAPI_ISteamNetworkingMessages_SendMessageToUser');
+ Resolve(ReceiveMessages,'SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel');
+ Resolve(Release,'SteamAPI_SteamNetworkingMessage_t_Release');
+
+ // An existing client keeps its own callback loop and shutdown sequence.
+ if GetUser()=0 then begin
+  if not aInitializeSteam then begin
+   raise ERNLSteamNetwork.Create('Steam client has not been initialized');
+  end;
+  Resolve(InitFlat,'SteamAPI_InitFlat');
+  Resolve(Shutdown,'SteamAPI_Shutdown');
+  Resolve(Callbacks,'SteamAPI_RunCallbacks');
+  if InitFlat(nil)<>0 then begin
+   raise ERNLSteamNetwork.Create('Steam client initialization failed');
+  end;
+  OwnsClient:=true;
+ end;
+ Messages:=GetMessages();
+ if not assigned(Messages) then begin
+  raise ERNLSteamNetwork.Create('Steam networking messages are unavailable');
+ end;
+end;
+
+// Even a failed constructor releases its own library reference and any client it started.
+procedure TRNLSteamNetwork.TAPI.Unload;
+begin
+ if OwnsClient then begin
+  Shutdown();
+  OwnsClient:=false;
+ end;
+ if Handle<>0 then begin
+{$if defined(Windows)}
+  FreeLibrary(Handle);
+{$elseif defined(Posix)}
+  dlclose(pointer(Handle));
+{$else}
+  DynLibs.UnloadLibrary(Handle);
+{$ifend}
+  Handle:=0;
+ end;
+end;
+
+// The normal case is a game which already runs Steam callbacks for its lobby.
+constructor TRNLSteamNetwork.Create(const aInstance:TRNLInstance);
+begin
+ Create(aInstance,'',false);
+end;
+
+// Each endpoint in this network belongs to the identity returned by the client itself.
+constructor TRNLSteamNetwork.Create(const aInstance:TRNLInstance;const aLibraryName:TRNLString;
+                                    const aInitializeSteam:boolean);
+var Identity:TIdentity;
+    Sockets:pointer;
+begin
+ inherited Create(aInstance);
+ fNextPort:=RNLSteamFirstDynamicPort;
+ fAPI.Load(aLibraryName,aInitializeSteam);
+ Sockets:=fAPI.GetSockets();
+ FillChar(Identity,SizeOf(TIdentity),#0);
+ if assigned(Sockets) and fAPI.GetIdentity(Sockets,@Identity) then begin
+  fLocalSteamID:=fAPI.GetID(@Identity);
+ end;
+ if fLocalSteamID=0 then begin
+  raise ERNLSteamNetwork.Create('Steam client has no local SteamID');
+ end;
+end;
+
+// The application can have other Steam channels open to the same peers.
+destructor TRNLSteamNetwork.Destroy;
+begin
+ fAPI.Unload;
+ inherited Destroy;
+end;
+
+// Standalone applications call this from their main loop, outside Host.Service.
+procedure TRNLSteamNetwork.RunCallbacks;
+begin
+ if fAPI.OwnsClient then begin
+  fAPI.Callbacks();
+ end;
+end;
+
+// Lobby membership is independent of the existence of a Steam session.
+function TRNLSteamNetwork.FindPeer(const aSteamID:TRNLUInt64):TRNLSizeInt;
+var Index:TRNLSizeInt;
+begin
+ for Index:=0 to fCountAllowed-1 do begin
+  if fAllowed[Index]=aSteamID then begin
+   result:=Index;
+   exit;
+  end;
+ end;
+ result:=-1;
+end;
+
+// Admission covers both directions since sending a Steam message implicitly accepts a session.
+procedure TRNLSteamNetwork.AllowPeer(const aSteamID:TRNLUInt64);
+begin
+ if (aSteamID<>0) and (FindPeer(aSteamID)<0) then begin
+  if length(fAllowed)<=fCountAllowed then begin
+   SetLength(fAllowed,(fCountAllowed*2)+16);
+  end;
+  fAllowed[fCountAllowed]:=aSteamID;
+  inc(fCountAllowed);
+  fNextAccept:=fInstance.Time;
+ end;
+end;
+
+// A pending datagram from a former member loses its admission immediately.
+procedure TRNLSteamNetwork.RemovePeer(const aSteamID:TRNLUInt64);
+var Index:TRNLSizeInt;
+    Slot:PEndpoint;
+begin
+ Index:=FindPeer(aSteamID);
+ if Index>=0 then begin
+  dec(fCountAllowed);
+  fAllowed[Index]:=fAllowed[fCountAllowed];
+  for Index:=0 to length(fEndpoints)-1 do begin
+   Slot:=@fEndpoints[Index];
+   if (Slot^.Size>0) and (SteamIDOf(Slot^.Sender)=aSteamID) then begin
+    Slot^.Size:=0;
+   end;
+  end;
+ end;
+end;
+
+// A request may arrive after the lobby member was admitted. Periodic acceptance also handles
+// a reconnect without taking over any of the application's global Steam callbacks.
+procedure TRNLSteamNetwork.AcceptSessions;
+var Index:TRNLSizeInt;
+    Identity:TIdentity;
+    Now_:TRNLTime;
+begin
+ Now_:=fInstance.Time;
+ if (fCountAllowed>0) and (Now_>=fNextAccept) then begin
+  fNextAccept:=Now_+RNLSteamAcceptInterval;
+  FillChar(Identity,SizeOf(TIdentity),#0);
+  for Index:=0 to fCountAllowed-1 do begin
+   fAPI.SetID(@Identity,fAllowed[Index]);
+   fAPI.Accept(fAPI.Messages,@Identity);
+  end;
+ end;
+end;
+
+// A reserved /64 leaves room for the complete ID, including its universe and account type.
+class function TRNLSteamNetwork.AddressFor(const aSteamID:TRNLUInt64;const aPort:TRNLUInt16):TRNLAddress;
+var Value:TRNLUInt64;
+begin
+ Value:=TRNLEndianness.HostToNet64(RNLSteamAddressPrefix);
+ Move(Value,result.Host.Addr[0],SizeOf(Value));
+ Value:=TRNLEndianness.HostToNet64(aSteamID);
+ Move(Value,result.Host.Addr[8],SizeOf(Value));
+ result.ScopeID:=0;
+ result.Port:=aPort;
+end;
+
+// The prefix alone reserves the namespace, even for an invalid identity.
+class function TRNLSteamNetwork.IsSteamAddress(const aAddress:TRNLAddress):boolean;
+var Value:TRNLUInt64;
+begin
+ Move(aAddress.Host.Addr[0],Value,SizeOf(Value));
+ result:=TRNLEndianness.NetToHost64(Value)=RNLSteamAddressPrefix;
+end;
+
+// A native address never identifies a Steam user.
+class function TRNLSteamNetwork.SteamIDOf(const aAddress:TRNLAddress):TRNLUInt64;
+var Value:TRNLUInt64;
+begin
+ result:=0;
+ if IsSteamAddress(aAddress) and (aAddress.ScopeID=0) then begin
+  Move(aAddress.Host.Addr[8],Value,SizeOf(Value));
+  result:=TRNLEndianness.NetToHost64(Value);
+ end;
+end;
+
+// Handles are one-based indices. A closed socket has no receive queue.
+function TRNLSteamNetwork.Endpoint(const aSocket:TRNLSocket):PEndpoint;
+begin
+ result:=nil;
+ if (aSocket>0) and (TRNLPtrUInt(aSocket)<=TRNLPtrUInt(length(fEndpoints))) then begin
+  result:=@fEndpoints[aSocket-1];
+  if not result^.Active then begin
+   result:=nil;
+  end;
+ end;
+end;
+
+// One consumer per channel prevents one host from taking another host's packets.
+function TRNLSteamNetwork.PortInUse(const aPort:TRNLUInt16):boolean;
+var Index:TRNLSizeInt;
+begin
+ for Index:=0 to length(fEndpoints)-1 do begin
+  if fEndpoints[Index].Port=aPort then begin
+   result:=true;
+   exit;
+  end;
+ end;
+ result:=false;
+end;
+
+// Steam addresses use only the IPv6 slot of the host's socket table.
+function TRNLSteamNetwork.SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket;
+var Index:TRNLSizeInt;
+begin
+ result:=RNL_SOCKET_NULL;
+ if (aType=RNL_SOCKET_TYPE_DATAGRAM) and (aFamily=RNL_IPV6) then begin
+  Index:=0;
+  while (Index<length(fEndpoints)) and fEndpoints[Index].Active do begin
+   inc(Index);
+  end;
+  if length(fEndpoints)<=Index then begin
+   SetLength(fEndpoints,(Index*2)+16);
+  end;
+  fEndpoints[Index].Active:=true;
+  result:=TRNLSocket(Index+1);
+ end;
+end;
+
+// No native message pointer survives a call to Poll.
+procedure TRNLSteamNetwork.SocketDestroy(const aSocket:TRNLSocket);
+var Slot:PEndpoint;
+begin
+ Slot:=Endpoint(aSocket);
+ if assigned(Slot) then begin
+  FillChar(Slot^,SizeOf(TEndpoint),#0);
+ end;
+end;
+
+// Port zero requests an unused channel in the dynamic port range.
+function TRNLSteamNetwork.SocketBind(const aSocket:TRNLSocket;const aAddress:PRNLAddress;
+                                     const aFamily:TRNLAddressFamily):boolean;
+var Slot:PEndpoint;
+    Port,FirstPort:TRNLUInt16;
+begin
+ result:=false;
+ Slot:=Endpoint(aSocket);
+ if (not assigned(Slot)) or (Slot^.Port<>0) or (aFamily<>RNL_IPV6) then begin
+  exit;
+ end;
+
+ // An explicit binding must name the current Steam client.
+ Port:=0;
+ if assigned(aAddress) then begin
+  if (not aAddress^.Host.Equals(RNL_HOST_ANY)) and (SteamIDOf(aAddress^)<>fLocalSteamID) then begin
+   exit;
+  end;
+  Port:=aAddress^.Port;
+ end;
+
+ // The search terminates even when the entire dynamic range is occupied.
+ if Port=0 then begin
+  FirstPort:=fNextPort;
+  repeat
+   Port:=fNextPort;
+   if fNextPort=High(TRNLUInt16) then begin
+    fNextPort:=RNLSteamFirstDynamicPort;
+   end else begin
+    inc(fNextPort);
+   end;
+   if not PortInUse(Port) then begin
+    break;
+   end;
+  until fNextPort=FirstPort;
+ end;
+ if not PortInUse(Port) then begin
+  Slot^.Port:=Port;
+  result:=true;
+ end;
+end;
+
+// A wildcard binding becomes a usable return address after the port has been assigned.
+function TRNLSteamNetwork.SocketGetAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress;
+                                           const aFamily:TRNLAddressFamily):boolean;
+var Slot:PEndpoint;
+begin
+ Slot:=Endpoint(aSocket);
+ result:=assigned(Slot) and (Slot^.Port<>0) and (aFamily=RNL_IPV6);
+ if result then begin
+  aAddress:=AddressFor(fLocalSteamID,Slot^.Port);
+ end;
+end;
+
+// RNL owns retransmission, ordering and aggregation. A queue limit or an unavailable peer
+// drops one datagram without stopping service for the other players.
+function TRNLSteamNetwork.Send(const aSocket:TRNLSocket;const aAddress:PRNLAddress;const aData;
+                               const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt;
+// The source port is in network byte order. The destination port selects the Steam channel.
+type TDatagram=packed record
+      Port:TRNLUInt16;
+      Data:TPayload;
+     end;
+var Slot:PEndpoint;
+    SteamID:TRNLUInt64;
+    Identity:TIdentity;
+    Datagram:TDatagram;
+begin
+ Slot:=Endpoint(aSocket);
+ if (not assigned(Slot)) or (Slot^.Port=0) then begin
+  result:=-1;
+  exit;
+ end;
+
+ // In particular, a message to an unknown user would implicitly accept their Steam session.
+ result:=0;
+ if (not assigned(aAddress)) or (aAddress^.Port=0) or (aFamily<>RNL_IPV6) or
+    (aDataLength<=0) or (aDataLength>SizeOf(TPayload)) then begin
+  exit;
+ end;
+ SteamID:=SteamIDOf(aAddress^);
+ if FindPeer(SteamID)<0 then begin
+  exit;
+ end;
+
+ // NoDelay would discard the initial handshake while Steam is still establishing a route.
+ FillChar(Identity,SizeOf(TIdentity),#0);
+ fAPI.SetID(@Identity,SteamID);
+ Datagram.Port:=TRNLEndianness.HostToNet16(Slot^.Port);
+ Move(aData,Datagram.Data[0],aDataLength);
+ if fAPI.SendMessage(fAPI.Messages,@Identity,@Datagram,aDataLength+SizeOf(Datagram.Port),
+                     RNLSteamSendUnreliableNoNagle or RNLSteamAutoRestartBrokenSession,
+                     RNLSteamChannelBase+aAddress^.Port)=RNLSteamSuccess then begin
+  result:=aDataLength;
+ end;
+end;
+
+// Reading ahead makes a nonblocking wait repeatable. Every message, including a rejected one,
+// goes back to Steam before the caller can process the datagram.
+function TRNLSteamNetwork.Poll(const aEndpoint:PEndpoint):boolean;
+var Incoming:PMessage;
+    SteamID:TRNLUInt64;
+    Port:TRNLUInt16;
+begin
+ result:=aEndpoint^.Size>0;
+ if result then begin
+  exit;
+ end;
+
+ // The sender identity comes exclusively from Steam's message metadata.
+ AcceptSessions;
+ Incoming:=nil;
+ if (fAPI.ReceiveMessages(fAPI.Messages,RNLSteamChannelBase+aEndpoint^.Port,Incoming,1)<>1) or
+    not assigned(Incoming) then begin
+  exit;
+ end;
+ try
+  if (not assigned(Incoming^.Data)) or (Incoming^.Size<=SizeOf(Port)) or
+     (Incoming^.Size>SizeOf(TPayload)+SizeOf(Port)) then begin
+   exit;
+  end;
+  SteamID:=fAPI.GetID(@Incoming^.Peer);
+  Move(Incoming^.Data^,Port,SizeOf(Port));
+  if (Port=0) or (FindPeer(SteamID)<0) then begin
+   exit;
+  end;
+
+  // The return port is the only field outside the original datagram.
+  aEndpoint^.Sender:=AddressFor(SteamID,TRNLEndianness.NetToHost16(Port));
+  aEndpoint^.Size:=Incoming^.Size-SizeOf(Port);
+  Move(PRNLUInt8Array(Incoming^.Data)^[SizeOf(Port)],aEndpoint^.Data[0],aEndpoint^.Size);
+  result:=true;
+ finally
+  fAPI.Release(Incoming);
+ end;
+end;
+
+// A short destination buffer discards just that datagram.
+function TRNLSteamNetwork.Receive(const aSocket:TRNLSocket;const aAddress:PRNLAddress;out aData;
+                                  const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt;
+var Slot:PEndpoint;
+begin
+ Slot:=Endpoint(aSocket);
+ if (not assigned(Slot)) or (Slot^.Port=0) then begin
+  result:=-1;
+  exit;
+ end;
+
+ // SocketWait may already have copied the next packet into the slot.
+ result:=0;
+ if (aFamily=RNL_IPV6) and Poll(Slot) then begin
+  if Slot^.Size<=aDataLength then begin
+   if assigned(aAddress) then begin
+    aAddress^:=Slot^.Sender;
+   end;
+   result:=Slot^.Size;
+   Move(Slot^.Data[0],aData,result);
+  end;
+  Slot^.Size:=0;
+ end;
+end;
+
+// Steam has no waitable socket handle. The interrupt event remains live between short polls.
+function TRNLSteamNetwork.SocketWait(const aSockets:array of TRNLSocket;var aConditions:TRNLSocketWaitConditions;
+                                     const aTimeout:TRNLInt64;const aEvent:TRNLNetworkEvent):boolean;
+var Socket:TRNLSocket;
+    Slot:PEndpoint;
+    Requested:TRNLSocketWaitConditions;
+    StartTime:TRNLTime;
+    Status:TRNLInt32;
+begin
+ result:=true;
+ StartTime:=fInstance.Time;
+ Requested:=aConditions;
+ aConditions:=[];
+ repeat
+
+  // Polling is nonblocking, including for a zero timeout.
+  for Socket in aSockets do begin
+   Slot:=Endpoint(Socket);
+   if assigned(Slot) and (Slot^.Port<>0) then begin
+    if RNL_SOCKET_WAIT_CONDITION_IO_SEND in Requested then begin
+     Include(aConditions,RNL_SOCKET_WAIT_CONDITION_IO_SEND);
+    end;
+    if (RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in Requested) and Poll(Slot) then begin
+     Include(aConditions,RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE);
+    end;
+   end;
+  end;
+  if (aConditions<>[]) or
+     ((aTimeout>=0) and (TRNLTime.RelativeDifference(fInstance.Time,StartTime)>=aTimeout)) then begin
+   exit;
+  end;
+
+  // The application owns the Steam callback loop, including while a host is blocked.
+  if assigned(aEvent) and (RNL_SOCKET_WAIT_CONDITION_SERVICE_INTERRUPT in Requested) then begin
+   Status:=TRNLNetworkEvent.WaitForMultipleEvents([aEvent],1);
+   if Status=0 then begin
+    Include(aConditions,RNL_SOCKET_WAIT_CONDITION_SERVICE_INTERRUPT);
+    exit;
+   end else if Status=-3 then begin
+    result:=false;
+    exit;
+   end;
+  end else begin
+   Sleep(1);
+  end;
+ until false;
+end;
+
+// The host and the two borrowed networks share one clock and one service thread.
+constructor TRNLCompositeNetwork.Create(const aInstance:TRNLInstance;const aPrimary:TRNLNetwork;
+                                        const aSteam:TRNLSteamNetwork);
+begin
+ inherited Create(aInstance);
+ if (not assigned(aPrimary)) or (not assigned(aSteam)) or (aPrimary=aSteam) or
+    (aPrimary.fInstance<>aInstance) or (aSteam.fInstance<>aInstance) then begin
+  raise ERNLNetwork.Create('Composite networks need two distinct networks on the same instance');
+ end;
+ fPrimary:=aPrimary;
+ fSteam:=aSteam;
+end;
+
+// Any remaining virtual ports belong to the composite bindings.
+destructor TRNLCompositeNetwork.Destroy;
+begin
+ while fCountBindings>0 do begin
+  SocketDestroy(fBindings[fCountBindings-1].Primary);
+ end;
+ inherited Destroy;
+end;
+
+// The same handle value can name unrelated sockets in the two backends.
+function TRNLCompositeNetwork.FindBinding(const aSocket:TRNLSocket):PBinding;
+var Index:TRNLSizeInt;
+begin
+ for Index:=0 to fCountBindings-1 do begin
+  result:=@fBindings[Index];
+  if result^.Primary=aSocket then begin
+   exit;
+  end;
+ end;
+ result:=nil;
+end;
+
+// A DNS answer cannot select a Steam peer.
+function TRNLCompositeNetwork.AddressSetHost(var aAddress:TRNLAddress;const aName:TRNLRawByteString;
+                                             const aFamily:TRNLAddressFamily):boolean;
+begin
+ result:=fPrimary.AddressSetHost(aAddress,aName,aFamily) and not TRNLSteamNetwork.IsSteamAddress(aAddress);
+end;
+
+// Virtual identities never go to the system resolver.
+function TRNLCompositeNetwork.AddressGetHost(const aAddress:TRNLAddress;out aName;const aNameLength:TRNLInt32;
+                                             const aFlags:TRNLInt32):boolean;
+begin
+ result:=(not TRNLSteamNetwork.IsSteamAddress(aAddress)) and
+         fPrimary.AddressGetHost(aAddress,aName,aNameLength,aFlags);
+end;
+
+// SteamIDOf provides the numeric identity for a virtual address.
+function TRNLCompositeNetwork.AddressGetHostIP(const aAddress:TRNLAddress;out aName;
+                                               const aNameLength:TRNLInt32):boolean;
+begin
+ result:=(not TRNLSteamNetwork.IsSteamAddress(aAddress)) and
+         fPrimary.AddressGetHostIP(aAddress,aName,aNameLength);
+end;
+
+// Only the primary network has physical interfaces.
+function TRNLCompositeNetwork.AddressGetPrimaryInterfaceHostIP(var aAddress:TRNLAddress;
+                                                               const aFamily:TRNLAddressFamily;
+                                                               const aInterfaceHostAddressType:
+                                                               TRNLInterfaceHostAddressType):boolean;
+begin
+ result:=fPrimary.AddressGetPrimaryInterfaceHostIP(aAddress,aFamily,aInterfaceHostAddressType);
+end;
+
+// Candidate gathering remains on the IP side of the composite.
+function TRNLCompositeNetwork.AddressGetInterfaceHostIPs(out aAddresses:TRNLHostAddresses;
+                                                         const aFamily:TRNLAddressFamily;
+                                                         const aInterfaceHostAddressType:
+                                                         TRNLInterfaceHostAddressType):boolean;
+begin
+ result:=fPrimary.AddressGetInterfaceHostIPs(aAddresses,aFamily,aInterfaceHostAddressType);
+end;
+
+// A TURN-backed primary can still report its relay.
+function TRNLCompositeNetwork.GetRelayedAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress):boolean;
+begin
+ result:=fPrimary.GetRelayedAddress(aSocket,aAddress);
+end;
+
+// Only datagram sockets can share their port with Steam.
+function TRNLCompositeNetwork.SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket;
+begin
+ if aType=RNL_SOCKET_TYPE_DATAGRAM then begin
+  result:=fPrimary.SocketCreate(aType,aFamily);
+ end else begin
+  result:=RNL_SOCKET_NULL;
+ end;
+end;
+
+// The last mapping fills the released slot. The primary handle stays stable.
+procedure TRNLCompositeNetwork.SocketDestroy(const aSocket:TRNLSocket);
+var Binding:PBinding;
+begin
+ Binding:=FindBinding(aSocket);
+ if assigned(Binding) then begin
+  fSteam.SocketDestroy(Binding^.Steam);
+  dec(fCountBindings);
+  Binding^:=fBindings[fCountBindings];
+ end;
+ fPrimary.SocketDestroy(aSocket);
+end;
+
+// The public address remains usable by existing IP peers.
+function TRNLCompositeNetwork.SocketGetAddress(const aSocket:TRNLSocket;out aAddress:TRNLAddress;
+                                               const aFamily:TRNLAddressFamily):boolean;
+begin
+ result:=fPrimary.SocketGetAddress(aSocket,aAddress,aFamily);
+end;
+
+// Socket options apply to the real datagram socket.
+function TRNLCompositeNetwork.SocketSetOption(const aSocket:TRNLSocket;const aOption:TRNLSocketOption;
+                                              const aValue:TRNLInt32):boolean;
+begin
+ result:=fPrimary.SocketSetOption(aSocket,aOption,aValue);
+end;
+
+// The primary owns the system socket state.
+function TRNLCompositeNetwork.SocketGetOption(const aSocket:TRNLSocket;const aOption:TRNLSocketOption;
+                                              out aValue:TRNLInt32):boolean;
+begin
+ result:=fPrimary.SocketGetOption(aSocket,aOption,aValue);
+end;
+
+// A dual-stack socket and an IPv6-only socket each carry the corresponding Steam port.
+// An IPv4 socket alongside them stays a plain IP socket.
+function TRNLCompositeNetwork.SocketBind(const aSocket:TRNLSocket;const aAddress:PRNLAddress;
+                                         const aFamily:TRNLAddressFamily):boolean;
+var LocalAddress:TRNLAddress;
+    SteamSocket:TRNLSocket;
+    Binding:PBinding;
+begin
+ result:=false;
+ if (assigned(aAddress) and TRNLSteamNetwork.IsSteamAddress(aAddress^)) or
+    assigned(FindBinding(aSocket)) then begin
+  exit;
+ end;
+ result:=fPrimary.SocketBind(aSocket,aAddress,aFamily);
+ if (not result) or (aFamily<>RNL_IPV6) then begin
+  exit;
+ end;
+
+ // An ephemeral port is only known after the primary socket has been bound.
+ result:=false;
+ if not fPrimary.SocketGetAddress(aSocket,LocalAddress,aFamily) then begin
+  exit;
+ end;
+ LocalAddress.Host:=RNL_HOST_ANY;
+ LocalAddress.ScopeID:=0;
+ SteamSocket:=fSteam.SocketCreate(RNL_SOCKET_TYPE_DATAGRAM,RNL_IPV6);
+ if SteamSocket=RNL_SOCKET_NULL then begin
+  exit;
+ end;
+
+ // Ownership of the second socket passes to the binding only after both operations succeeded.
+ try
+  if not fSteam.SocketBind(SteamSocket,@LocalAddress,RNL_IPV6) then begin
+   exit;
+  end;
+  if length(fBindings)<=fCountBindings then begin
+   SetLength(fBindings,(fCountBindings*2)+16);
+  end;
+  Binding:=@fBindings[fCountBindings];
+  Binding^.Primary:=aSocket;
+  Binding^.Steam:=SteamSocket;
+  Binding^.SteamFirst:=false;
+  inc(fCountBindings);
+  result:=true;
+ finally
+  if not result then begin
+   fSteam.SocketDestroy(SteamSocket);
+  end;
+ end;
+end;
+
+// One destination selects one backend. A rejected Steam send must never fall through to UDP.
+function TRNLCompositeNetwork.Send(const aSocket:TRNLSocket;const aAddress:PRNLAddress;const aData;
+                                   const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt;
+var Binding:PBinding;
+begin
+ if assigned(aAddress) and TRNLSteamNetwork.IsSteamAddress(aAddress^) then begin
+  Binding:=FindBinding(aSocket);
+  if assigned(Binding) then begin
+   result:=fSteam.Send(Binding^.Steam,aAddress,aData,aDataLength,RNL_IPV6);
+  end else begin
+   result:=0;
+  end;
+ end else begin
+  result:=fPrimary.Send(aSocket,aAddress,aData,aDataLength,aFamily);
+ end;
+end;
+
+// Alternating the first choice prevents a busy IP socket from starving Steam or vice versa.
+function TRNLCompositeNetwork.Receive(const aSocket:TRNLSocket;const aAddress:PRNLAddress;out aData;
+                                      const aDataLength:TRNLSizeInt;const aFamily:TRNLAddressFamily):TRNLSizeInt;
+var Binding:PBinding;
+    Sender:TRNLAddress;
+begin
+ Binding:=FindBinding(aSocket);
+ if assigned(Binding) and Binding^.SteamFirst then begin
+  result:=fSteam.Receive(Binding^.Steam,aAddress,aData,aDataLength,RNL_IPV6);
+  if result<>0 then begin
+   Binding^.SteamFirst:=false;
+   exit;
+  end;
+ end;
+
+ // An IP sender can never claim an identity in the virtual address range.
+ result:=fPrimary.Receive(aSocket,@Sender,aData,aDataLength,aFamily);
+ if result>0 then begin
+  if TRNLSteamNetwork.IsSteamAddress(Sender) then begin
+   result:=0;
+  end else begin
+   if assigned(aAddress) then begin
+    aAddress^:=Sender;
+   end;
+   if assigned(Binding) then begin
+    Binding^.SteamFirst:=true;
+   end;
+  end;
+ end;
+
+ // The first backend may be empty even while the other is busy.
+ if (result=0) and assigned(Binding) and not Binding^.SteamFirst then begin
+  result:=fSteam.Receive(Binding^.Steam,aAddress,aData,aDataLength,RNL_IPV6);
+ end;
+end;
+
+// The primary handles interrupts and blocking. Only waits that include a Steam channel
+// need a bounded polling interval.
+function TRNLCompositeNetwork.SocketWait(const aSockets:array of TRNLSocket;
+                                         var aConditions:TRNLSocketWaitConditions;
+                                         const aTimeout:TRNLInt64;const aEvent:TRNLNetworkEvent):boolean;
+// Host.Start limits the number of sockets in a single wait.
+type TWaitSockets=array[0..RNL_MAXIMUM_SOCKETS_PER_WAIT-1] of TRNLSocket;
+var SteamSockets:TWaitSockets;
+    Socket:TRNLSocket;
+    Binding:PBinding;
+    Count:TRNLSizeInt;
+    Requested,Ready:TRNLSocketWaitConditions;
+    StartTime:TRNLTime;
+    Remaining:TRNLInt64;
+begin
+ Count:=0;
+ if RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in aConditions then begin
+  for Socket in aSockets do begin
+   Binding:=FindBinding(Socket);
+   if assigned(Binding) then begin
+    if Count>=length(SteamSockets) then begin
+     result:=false;
+     exit;
+    end;
+    SteamSockets[Count]:=Binding^.Steam;
+    inc(Count);
+   end;
+  end;
+ end;
+ if Count=0 then begin
+  result:=fPrimary.SocketWait(aSockets,aConditions,aTimeout,aEvent);
+  exit;
+ end;
+
+ // The caller's deadline applies to both backends together.
+ StartTime:=fInstance.Time;
+ Requested:=aConditions;
+ repeat
+  Ready:=[RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE];
+  result:=fSteam.SocketWait(Slice(SteamSockets,Count),Ready,0);
+  if (not result) or (Ready<>[]) then begin
+   aConditions:=Ready;
+   exit;
+  end;
+
+  // A zero timeout still checks the primary once.
+  Remaining:=1;
+  if aTimeout>=0 then begin
+   Remaining:=Max(0,Min(Remaining,aTimeout-TRNLTime.RelativeDifference(fInstance.Time,StartTime)));
+  end;
+  aConditions:=Requested;
+  result:=fPrimary.SocketWait(aSockets,aConditions,Remaining,aEvent);
+ until (not result) or (aConditions<>[]) or (Remaining=0);
 end;
 
 constructor TRNLRealNetwork.Create(const aInstance:TRNLInstance);
