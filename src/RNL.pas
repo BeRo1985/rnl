@@ -372,7 +372,7 @@ uses {$if defined(Posix)}
 {    Generics.Defaults,
      Generics.Collections;}
 
-const RNL_VERSION='1.00.2026.08.03.19.09.0000';
+const RNL_VERSION='1.00.2026.12.14.23.31.0000';
 
 type PPRNLInt8=^PRNLInt8;
      PRNLInt8=^TRNLInt8;
@@ -555,6 +555,16 @@ const RNL_PROTOCOL_VERSION_MAJOR=1;
       // The part of a version number which has to match for two hosts to speak to each other at
       // all, so major and minor while the patch level is ignored
       RNL_PROTOCOL_VERSION_COMPATIBILITY_MASK=TRNLUInt64($ffffffffffff0000);
+
+      // Earlier builds ignore the patch word and reply with zero. Only a tagged offer is a capability set.
+      RNL_PROTOCOL_EXTENSION_TAG=$e500;
+      RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK=1;
+      RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED=2;
+      RNL_PROTOCOL_EXTENSION_MASK=RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK or RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED;
+
+      // Bounded send history and a selective acknowledgment covering the latest 64 sequence numbers.
+      RNL_DATAGRAM_HISTORY_SIZE=4096;
+      RNL_DATAGRAM_ACK_BITS=64;
 
       RNL_TIME_HALF_OVERFLOW=TRNLUInt64($2000000000000000); // 1/8 of a 64-bit unsigned integer
 
@@ -5280,6 +5290,11 @@ type PRNLVersion=^TRNLVersion;
        Data:array[0..RNL_AUTHENTICATION_TOKEN_SIZE-1] of TRNLUInt8;
      end;
 
+     // Each optional transport extension has an independent migration policy.
+     {$scopedenums on}
+     TRNLProtocolExtensionMode=(Off,Allowed,Required);
+     {$scopedenums off}
+
      // How much of the handshake the Ed25519 signature covers.
      //
      // Historically it covered only the two ephemeral X25519 public keys, which binds the signature
@@ -5419,6 +5434,7 @@ type PRNLVersion=^TRNLVersion;
        // Whether this one handshake signs the whole transcript, which is decided once from the
        // protocol version of the very first packet and then holds for the rest of it
        fTranscriptBinding:boolean;
+       fExtensions:TRNLUInt8;
        // Filled in as the handshake progresses and hashed for the signature. Doubles as the
        // snapshot which keeps a retransmitted challenge request identical to the first one.
        fTranscript:TRNLProtocolTranscript;
@@ -5861,7 +5877,8 @@ type PRNLVersion=^TRNLVersion;
        RNL_PROTOCOL_BLOCK_PACKET_TYPE_BANDWIDTH_LIMITS=5,
        RNL_PROTOCOL_BLOCK_PACKET_TYPE_BANDWIDTH_LIMITS_ACKNOWLEGDEMENT=6,
        RNL_PROTOCOL_BLOCK_PACKET_TYPE_MTU_PROBE=7,
-       RNL_PROTOCOL_BLOCK_PACKET_TYPE_CHANNEL=8
+       RNL_PROTOCOL_BLOCK_PACKET_TYPE_CHANNEL=8,
+       RNL_PROTOCOL_BLOCK_PACKET_TYPE_DATAGRAM_ACK=9
       );
 
      PRNLProtocolBlockPacketHeader=^TRNLProtocolBlockPacketHeader;
@@ -5924,6 +5941,13 @@ type PRNLVersion=^TRNLVersion;
       PayloadDataLength:TRNLUInt16;
      end;
 
+     // Bit zero confirms Largest itself. Earlier datagrams occupy successively higher bits.
+     TRNLProtocolBlockPacketDatagramAck=packed record
+      Header:TRNLProtocolBlockPacketHeader;
+      Largest:TRNLUInt64;
+      Bits:TRNLUInt64;
+     end;
+
      PRNLProtocolBlockPacket=^TRNLProtocolBlockPacket;
      TRNLProtocolBlockPacket=packed record
       case TRNLProtocolBlockPacketType of
@@ -5953,6 +5977,9 @@ type PRNLVersion=^TRNLVersion;
        );
        RNL_PROTOCOL_BLOCK_PACKET_TYPE_CHANNEL:(
         Channel:TRNLProtocolBlockPacketChannel;
+       );
+       RNL_PROTOCOL_BLOCK_PACKET_TYPE_DATAGRAM_ACK:(
+        DatagramAck:TRNLProtocolBlockPacketDatagramAck;
        );
      end;
 
@@ -7003,6 +7030,38 @@ type PRNLVersion=^TRNLVersion;
 
      TRNLPeerIncomingEncryptedPacketSequenceBuffer=array of TRNLUInt64;
 
+     // The budget outlives a removed channel until its last queued fragment has been released.
+     TRNLPeerChannelBudget=class
+      private
+       fCount:TRNLSizeInt;
+       fBytes:TRNLUInt64;
+       fQueuedBytes:TRNLUInt64;
+       fDetached:boolean;
+      public
+       constructor Create;
+       destructor Destroy; override;
+       procedure Detach;
+     end;
+
+     // A broadcast has a distinct lifetime and enqueue time for each destination. Fragments share
+     // this reservation even when the acknowledgments arrive in a different order.
+     TRNLPeerOutgoingMessage=class
+      private
+       fMessage:TRNLMessage;
+       fBudget:TRNLPeerChannelBudget;
+       fBytes:TRNLUInt64;
+       fReferences:TRNLSizeInt;
+       fDiscardableAfter:TRNLTime;
+      public
+       constructor Create(const aMessage:TRNLMessage;const aBudget:TRNLPeerChannelBudget);
+       destructor Destroy; override;
+       procedure Release;
+       procedure FinishPacketization;
+     end;
+
+     // Entries that have not yet been assigned block sequence numbers.
+     TRNLPeerOutgoingMessageQueue=TRNLQueue<TRNLPeerOutgoingMessage>;
+
      TRNLPeerBlockPacketData=TBytes;
 
      PRNLPeerBlockPacket=^TRNLPeerBlockPacket;
@@ -7033,6 +7092,9 @@ type PRNLVersion=^TRNLVersion;
        // limited connection makes perfectly possible. Sending it now would be a duplicate of
        // something the counter side has already confirmed, so it is dropped on the way out instead
        fCancelled:boolean;
+       fReservation:TRNLPeerOutgoingMessage;
+       procedure Attach(const aEntry:TRNLPeerOutgoingMessage);
+      private
        fPendingResendOutgoingBlockPacketsList:TRNLPeerBlockPacketCircularDoublyLinkedListNode;
        function GetPointerToBlockPacket:PRNLProtocolBlockPacket; inline;
        function GetSize:TRNLSizeUInt;
@@ -7060,7 +7122,8 @@ type PRNLVersion=^TRNLVersion;
        RNL_PEER_RELIABLE_ORDERED_CHANNEL=0,
        RNL_PEER_RELIABLE_UNORDERED_CHANNEL=1,
        RNL_PEER_UNRELIABLE_ORDERED_CHANNEL=2,
-       RNL_PEER_UNRELIABLE_UNORDERED_CHANNEL=3
+       RNL_PEER_UNRELIABLE_UNORDERED_CHANNEL=3,
+       RNL_PEER_RELIABLE_SEQUENCED_CHANNEL=4
       );
 
      PRNLPeerChannelTypes=^TRNLPeerChannelTypes;
@@ -7077,7 +7140,29 @@ type PRNLVersion=^TRNLVersion;
 
        fIncomingMessageQueue:TRNLMessageQueue;
 
-       fOutgoingMessageQueue:TRNLMessageQueue;
+       fOutgoingMessageQueue:TRNLPeerOutgoingMessageQueue;
+       fBudget:TRNLPeerChannelBudget;
+       fMaximumOutgoingMessages:TRNLSizeInt;
+       fMaximumOutgoingBytes:TRNLUInt64;
+       fMaximumOutgoingUnreliableMessageAge:TRNLUInt32;
+       fReplacePendingMessages:boolean;
+       fSequencedChannel:boolean;
+       fRejectedMessages,fReplacedMessages:TRNLUInt64;
+       fPriority,fWeight:TRNLUInt16;
+       fDeficit:TRNLInt64;
+       fScheduled:TRNLPeerBlockPacketQueue;
+       function GetPendingMessages:TRNLSizeInt;
+       function GetPendingBytes:TRNLUInt64;
+       function GetMessageAge:TRNLUInt32;
+       procedure SetPriority(const aValue:TRNLUInt16);
+       procedure SetWeight(const aValue:TRNLUInt16);
+       procedure SetReplacePendingMessages(const aValue:boolean);
+       procedure QueueData(const aPacket:TRNLPeerBlockPacket;const aResend:boolean=false);
+       procedure ClearScheduled;
+       procedure ClearPending;
+       function CanEnqueue(const aSize:TRNLUInt64):boolean;
+       function Enqueue(const aMessage:TRNLMessage):boolean;
+       function IsSequenced:boolean;
 
        function GetMaximumUnfragmentedMessageSize:TRNLSizeUInt; virtual;
 
@@ -7099,6 +7184,9 @@ type PRNLVersion=^TRNLVersion;
        constructor Create(const aPeer:TRNLPeer;const aChannelNumber:TRNLUInt16); reintroduce; virtual;
        destructor Destroy; override;
 
+       function TrySendMessage(const aMessage:TRNLMessage):boolean;
+       function TrySendMessageData(const aData:TRNLPointer;const aDataLength:TRNLUInt32;
+                                   const aFlags:TRNLMessageFlags=[]):boolean;
        procedure SendMessage(const aMessage:TRNLMessage);
        procedure SendMessageData(const aData:TRNLPointer;const aDataLength:TRNLUInt32;const aFlags:TRNLMessageFlags=[]);
        procedure SendMessageBytes(const aBytes:TBytes;const aFlags:TRNLMessageFlags=[]); overload;
@@ -7111,10 +7199,19 @@ type PRNLVersion=^TRNLVersion;
 
        property MaximumUnfragmentedMessageSize:TRNLSizeUInt read GetMaximumUnfragmentedMessageSize;
 
-       // How much this channel is still carrying for its peer, as described at the getter above. Exposed
-       // because SendMessage enqueues without bound and never refuses: a sender which wants to notice a
-       // receiver that has quietly stopped acknowledging, before its queue grows without end, has nothing
-       // else to go by.
+       // Zero limits leave the queue unbounded. Pending counts include fragmented and paced data.
+       property MaximumOutgoingMessages:TRNLSizeInt read fMaximumOutgoingMessages write fMaximumOutgoingMessages;
+       property MaximumOutgoingBytes:TRNLUInt64 read fMaximumOutgoingBytes write fMaximumOutgoingBytes;
+       property PendingMessages:TRNLSizeInt read GetPendingMessages;
+       property PendingBytes:TRNLUInt64 read GetPendingBytes;
+       property RejectedMessages:TRNLUInt64 read fRejectedMessages;
+       property ReplacedMessages:TRNLUInt64 read fReplacedMessages;
+       property ReplacePendingMessages:boolean read fReplacePendingMessages write SetReplacePendingMessages;
+       // High(TRNLUInt32) inherits the host limit. Zero disables expiration for this channel.
+       property MaximumOutgoingUnreliableMessageAge:TRNLUInt32 read GetMessageAge
+                                                               write fMaximumOutgoingUnreliableMessageAge;
+       property Priority:TRNLUInt16 read fPriority write SetPriority;
+       property Weight:TRNLUInt16 read fWeight write SetWeight;
        property CountPendingOutgoing:TRNLSizeInt read GetCountPendingOutgoing;
 
      end;
@@ -7167,6 +7264,12 @@ type PRNLVersion=^TRNLVersion;
       private
 
        fOrdered:boolean;
+       fOutgoingGeneration,fIncomingGeneration:TRNLUInt64;
+       function GenerationSize:TRNLSizeUInt;
+       procedure TagGeneration(const aPacket:TRNLPeerBlockPacket;const aGeneration:TRNLUInt64);
+       function AcceptGeneration(const aPacket:TRNLPeerBlockPacket):boolean;
+       procedure Supersede;
+      private
 
        fIncomingBlockPackets:TRNLPeerReliableChannelBlockPacketBufferArray;
        fIncomingBlockPacketSequenceNumber:TRNLSequenceNumber;
@@ -7477,6 +7580,16 @@ type PRNLVersion=^TRNLVersion;
 
      TRNLPeerIncomingPacketQueue=TRNLQueue<TRNLPeerIncomingPacket>;
 
+     // Only successful sends enter the history. A zero length marks an unused or settled slot.
+     TRNLSentDatagram=record
+      SequenceNumber:TRNLUInt64;
+      SentTime:TRNLTime;
+      Size:TRNLUInt32;
+     end;
+
+     // The ring is allocated on the first successful send with datagram feedback enabled.
+     TRNLSentDatagrams=array of TRNLSentDatagram;
+
      TRNLPeerListNode=TRNLCircularDoublyLinkedListNode<TRNLPeer>;
 
      TRNLPeer=class(TRNLPeerListNode)
@@ -7550,6 +7663,10 @@ type PRNLVersion=^TRNLVersion;
        // side turns out to speak only the older version; as a responder it is decided by the
        // version of the incoming request and never changes.
        fTranscriptBinding:boolean;
+       fExtensions:TRNLUInt8;
+       function GetDatagramAcks:boolean;
+       function GetReliableSequenced:boolean;
+      private
        // The initiator side counterpart of the candidate's transcript
        fTranscript:TRNLProtocolTranscript;
 
@@ -7630,6 +7747,19 @@ type PRNLVersion=^TRNLVersion;
        // is already tracked by fOutgoingBandwidthRateTracker, and the difference between the two is
        // the whole point: the first says what was attempted, this one says what got through
        fDeliveryRateTracker:TRNLBandwidthRateTracker;
+       fLastUnreliableSend:TRNLTime;
+       fFlightSentBytes:TRNLInt64;
+       fSentDatagrams:TRNLSentDatagrams;
+       fOldestDatagram,fLargestReceived,fReceivedBits,fFirstPendingAck:TRNLUInt64;
+       fAckPending,fAckEliciting,fContainsUnreliable:boolean;
+       fAcknowledgedDatagrams,fLostDatagrams:TRNLUInt64;
+       procedure RecordDatagram(const aSequence:TRNLUInt64;const aSize:TRNLUInt32);
+       procedure ExpireDatagrams;
+       procedure ReceiveDatagram(const aSequence:TRNLUInt64);
+       procedure EnqueueDatagramAck(const aLargest,aBits:TRNLUInt64);
+       procedure QueueDatagramAck;
+       procedure ProcessDatagramAck(const aAck:TRNLProtocolBlockPacketDatagramAck);
+      private
 
        // The rate the controller has settled on, in bits per second, and zero while it is switched
        // off. Pushed into the outgoing rate limiter of this peer, which turns it into a spacing
@@ -7714,6 +7844,11 @@ type PRNLVersion=^TRNLVersion;
        fIncomingBlockPackets:TRNLPeerBlockPacketQueue;
 
        fOutgoingBlockPackets:TRNLPeerBlockPacketQueue;
+       fScheduleChannels:boolean;
+       fScheduledCount,fScheduleCursor:TRNLSizeInt;
+       procedure EnableScheduling;
+       function NextOutgoingQueue(out aChannel:TRNLPeerChannel):TRNLPeerBlockPacketQueue;
+      private
 
        fOutgoingMTUProbeBlockPackets:TRNLPeerBlockPacketQueue;
 
@@ -7837,7 +7972,8 @@ type PRNLVersion=^TRNLVersion;
 
        procedure DispatchConnectionTimeout;
 
-       procedure DispatchIncomingPacket(const aPayloadData;const aPayloadDataLength:TRNLSizeUInt;const aSentTime:TRNLUInt64);
+       procedure DispatchIncomingPacket(const aPayloadData;const aPayloadDataLength:TRNLSizeUInt;
+                                        const aSentTime,aSequence:TRNLUInt64);
 
        procedure DispatchIncomingPackets;
 
@@ -7882,6 +8018,10 @@ type PRNLVersion=^TRNLVersion;
        // and, at that, on a cleartext version field which an attacker can rewrite. A connection
        // which reports false here has the cleartext handshake fields unprotected.
        property TranscriptBinding:boolean read fTranscriptBinding;
+       property DatagramAcks:boolean read GetDatagramAcks;
+       property ReliableSequenced:boolean read GetReliableSequenced;
+       property AcknowledgedDatagrams:TRNLUInt64 read fAcknowledgedDatagrams;
+       property LostDatagrams:TRNLUInt64 read fLostDatagrams;
        property RemoteIncomingBandwidthLimit:TRNLUInt32 read fRemoteIncomingBandwidthLimit;
        property RemoteOutgoingBandwidthLimit:TRNLUInt32 read fRemoteOutgoingBandwidthLimit;
        property IncomingBandwidthRate:TRNLUInt32 read GetIncomingBandwidthRate;
@@ -8092,6 +8232,11 @@ type PRNLVersion=^TRNLVersion;
        fMaximumUnreliableBlockPacketsPerDispatch:TRNLUInt32;
 
        fTranscriptBindingMode:TRNLProtocolTranscriptBindingMode;
+       fDatagramAckMode,fReliableSequencedMode:TRNLProtocolExtensionMode;
+       fReceivedExtensions:TRNLUInt8;
+       function OfferedExtensions:TRNLUInt8;
+       function EffectiveChannelType(const aIndex:TRNLSizeInt;const aExtensions:TRNLUInt8):TRNLPeerChannelType;
+      private
 
        fPendingConnectionProtocolFallbackTimeout:TRNLUInt64;
 
@@ -8341,7 +8486,7 @@ type PRNLVersion=^TRNLVersion;
 
        class procedure ComputeTranscriptHash(out aHash:TRNLProtocolTranscriptHash;const aTranscript:TRNLProtocolTranscript); static;
 
-       function ProtocolVersionForTranscriptBinding(const aTranscriptBinding:boolean):TRNLUInt64;
+       function WireProtocolVersion(const aBinding:boolean;const aExtensions:TRNLUInt8):TRNLUInt64;
 
        function AcceptableProtocolVersion(const aProtocolVersion:TRNLUInt64;out aTranscriptBinding:boolean):boolean;
 
@@ -8576,6 +8721,9 @@ type PRNLVersion=^TRNLVersion;
        // ALLOWED speaks both versions and is meant for migrating an existing installation, not as
        // a destination.
        property TranscriptBindingMode:TRNLProtocolTranscriptBindingMode read fTranscriptBindingMode write fTranscriptBindingMode;
+       property DatagramAckMode:TRNLProtocolExtensionMode read fDatagramAckMode write fDatagramAckMode;
+       property ReliableSequencedMode:TRNLProtocolExtensionMode read fReliableSequencedMode
+                                                                write fReliableSequencedMode;
        // How long an initiator in ALLOWED offers the newer protocol version before it falls back to
        // the older one. Unused in the other two modes.
        property PendingConnectionProtocolFallbackTimeout:TRNLUInt64 read fPendingConnectionProtocolFallbackTimeout write fPendingConnectionProtocolFallbackTimeout;
@@ -9889,7 +10037,8 @@ const RNLDiscoveryRequestSignature:TRNLDiscoverySignature=('R','N','L','D','R',#
         SizeOf(TRNLProtocolBlockPacketBandwidthLimits),
         SizeOf(TRNLProtocolBlockPacketBandwidthLimitsAcknowledgement),
         SizeOf(TRNLProtocolBlockPacketMTUProbe),
-        SizeOf(TRNLProtocolBlockPacketChannel)
+        SizeOf(TRNLProtocolBlockPacketChannel),
+        SizeOf(TRNLProtocolBlockPacketDatagramAck)
        );
 
       RNLNormalPacketPeerStates=
@@ -39752,8 +39901,9 @@ begin
  inherited Create;
  if RNLInitializationReferenceCounter=0 then begin
   GlobalInitialize;
-  inc(RNLInitializationReferenceCounter);
  end;
+ // Each live instance owns one reference, including additional hosts created through the C API.
+ inc(RNLInitializationReferenceCounter);
  fTimeBase:=0;
 {$if defined(RNL_DEBUG)}
  fDebugLock:=TCriticalSection.Create;
@@ -40683,8 +40833,9 @@ constructor TRNLRealNetwork.Create(const aInstance:TRNLInstance);
 begin
  if RNLNetworkInitializationReferenceCounter=0 then begin
   GlobalInitialize;
-  inc(RNLNetworkInitializationReferenceCounter);
  end;
+ // Closing one host must leave the platform socket library active for every other host.
+ inc(RNLNetworkInitializationReferenceCounter);
  fTotalCreatedSocketWaitEvents:=0;
 {$ifdef Windows}
  fSocketWaitEventLock:=TCriticalSection.Create;
@@ -46972,6 +47123,74 @@ begin
  end;
 end;
 
+// The channel owns the initial empty budget.
+constructor TRNLPeerChannelBudget.Create;
+begin
+ inherited Create;
+end;
+
+// All reservations have been returned.
+destructor TRNLPeerChannelBudget.Destroy;
+begin
+ inherited Destroy;
+end;
+
+// A peer may still hold packets when a channel is removed.
+procedure TRNLPeerChannelBudget.Detach;
+begin
+ fDetached:=true;
+ if fCount=0 then begin
+  Free;
+ end;
+end;
+
+// One charge per application message, independent of how many fragments or retransmissions it needs.
+constructor TRNLPeerOutgoingMessage.Create(const aMessage:TRNLMessage;const aBudget:TRNLPeerChannelBudget);
+begin
+ inherited Create;
+ fReferences:=1;
+ fMessage:=aMessage;
+ fMessage.IncRef;
+ fBudget:=aBudget;
+ fBytes:=aMessage.fDataLength;
+ inc(fBudget.fCount);
+ inc(fBudget.fBytes,fBytes);
+ inc(fBudget.fQueuedBytes,fBytes);
+end;
+
+// The last packet releases the entire charge even when the tail fragment arrived first.
+destructor TRNLPeerOutgoingMessage.Destroy;
+begin
+ if assigned(fMessage) then begin
+  dec(fBudget.fQueuedBytes,fBytes);
+  fMessage.DecRef;
+ end;
+ dec(fBudget.fBytes,fBytes);
+ dec(fBudget.fCount);
+ if fBudget.fDetached and (fBudget.fCount=0) then begin
+  fBudget.Free;
+ end;
+ inherited Destroy;
+end;
+
+// Queue operations and fragment disposal run on the owning host thread.
+procedure TRNLPeerOutgoingMessage.Release;
+begin
+ dec(fReferences);
+ if fReferences=0 then begin
+  Free;
+ end;
+end;
+
+// Once copied to blocks, the application buffer is no longer needed.
+procedure TRNLPeerOutgoingMessage.FinishPacketization;
+begin
+ dec(fBudget.fQueuedBytes,fBytes);
+ fMessage.DecRef;
+ fMessage:=nil;
+ Release;
+end;
+
 constructor TRNLPeerBlockPacket.Create(const aPeer:TRNLPeer);
 begin
  inherited Create;
@@ -46994,8 +47213,19 @@ end;
 
 destructor TRNLPeerBlockPacket.Destroy;
 begin
+ if assigned(fReservation) then begin
+  fReservation.Release;
+ end;
  fBlockPacketData:=nil;
  inherited Destroy;
+end;
+
+// Every fragment carries the enqueue deadline and a share of the same reservation.
+procedure TRNLPeerBlockPacket.Attach(const aEntry:TRNLPeerOutgoingMessage);
+begin
+ fReservation:=aEntry;
+ inc(aEntry.fReferences);
+ fDiscardableAfter:=aEntry.fDiscardableAfter;
 end;
 
 procedure TRNLPeerBlockPacket.IncRef;
@@ -47059,7 +47289,10 @@ begin
 
  fIncomingMessageQueue:=TRNLMessageQueue.Create;
 
- fOutgoingMessageQueue:=TRNLMessageQueue.Create;
+ fOutgoingMessageQueue:=TRNLPeerOutgoingMessageQueue.Create;
+ fBudget:=TRNLPeerChannelBudget.Create;
+ fMaximumOutgoingUnreliableMessageAge:=High(TRNLUInt32);
+ fWeight:=1;
 
 end;
 
@@ -47071,9 +47304,10 @@ begin
   Message.DecRef;
  end;
 
- while fOutgoingMessageQueue.Dequeue(Message) do begin
-  Message.DecRef;
- end;
+ ClearScheduled;
+ fScheduled.Free;
+ ClearPending;
+ fBudget.Detach;
 
  fIncomingMessageQueue.Free;
 
@@ -47118,9 +47352,10 @@ end;
 
 function TRNLPeerChannel.GetCountPendingOutgoing:TRNLSizeInt;
 begin
- // The unreliable channels hand every message straight over to the peer, so nothing of theirs
- // stays behind once their message queue has been drained
  result:=fOutgoingMessageQueue.Count;
+ if assigned(fScheduled) then begin
+  inc(result,fScheduled.Count);
+ end;
 end;
 
 function TRNLPeerChannel.GetMaximumUnfragmentedMessageSize:TRNLSizeUInt;
@@ -47131,12 +47366,207 @@ begin
                      SizeOf(TRNLProtocolBlockPacketChannel));
 end;
 
+// The public budget includes all fragments still waiting for delivery.
+function TRNLPeerChannel.GetPendingMessages:TRNLSizeInt;
+begin
+ result:=fBudget.fCount;
+end;
+
+// Payload bytes are counted once, irrespective of header size and retries.
+function TRNLPeerChannel.GetPendingBytes:TRNLUInt64;
+begin
+ result:=fBudget.fBytes;
+end;
+
+// A channel may explicitly opt out of the host deadline by setting its own limit to zero.
+function TRNLPeerChannel.GetMessageAge:TRNLUInt32;
+begin
+ result:=fMaximumOutgoingUnreliableMessageAge;
+ if result=High(TRNLUInt32) then begin
+  result:=fHost.fMaximumOutgoingUnreliableMessageAge;
+ end;
+end;
+
+// Scheduling is opt-in and applies even to packets already held by the rate limiter.
+procedure TRNLPeerChannel.SetPriority(const aValue:TRNLUInt16);
+begin
+ fPriority:=aValue;
+ fPeer.EnableScheduling;
+ fDeficit:=0;
+end;
+
+// Each visit grants at least one quantum of service.
+procedure TRNLPeerChannel.SetWeight(const aValue:TRNLUInt16);
+begin
+ fWeight:=Max(1,aValue);
+ fPeer.EnableScheduling;
+ fDeficit:=0;
+end;
+
+// Unreliable blocks have to be individually removable even if the option changes during a burst.
+procedure TRNLPeerChannel.SetReplacePendingMessages(const aValue:boolean);
+begin
+ if aValue and (self is TRNLPeerUnreliableChannel) then begin
+  fPeer.EnableScheduling;
+ end;
+ fReplacePendingMessages:=aValue;
+end;
+
+// Control traffic stays on the peer queue. Retransmissions use the front of their own data queue.
+procedure TRNLPeerChannel.QueueData(const aPacket:TRNLPeerBlockPacket;const aResend:boolean);
+var Queue:TRNLPeerBlockPacketQueue;
+begin
+ if IsSequenced then begin
+  fPeer.EnableScheduling;
+ end;
+ if fPeer.fScheduleChannels then begin
+  if not assigned(fScheduled) then begin
+   fScheduled:=TRNLPeerBlockPacketQueue.Create;
+  end;
+  Queue:=fScheduled;
+  inc(fPeer.fScheduledCount);
+ end else begin
+  Queue:=fPeer.fOutgoingBlockPackets;
+ end;
+ if aResend then begin
+  Queue.EnqueueAtFront(aPacket);
+ end else begin
+  Queue.Enqueue(aPacket);
+ end;
+end;
+
+// Only replaceable channels can abandon blocks after packetization.
+procedure TRNLPeerChannel.ClearScheduled;
+var Packet:TRNLPeerBlockPacket;
+begin
+ if assigned(fScheduled) then begin
+  while fScheduled.Dequeue(Packet) do begin
+   dec(fPeer.fScheduledCount);
+   Packet.DecRef;
+  end;
+ end;
+ fDeficit:=0;
+end;
+
+// Messages still in the queue have no assigned sequence numbers.
+procedure TRNLPeerChannel.ClearPending;
+var Entry:TRNLPeerOutgoingMessage;
+begin
+ while fOutgoingMessageQueue.Dequeue(Entry) do begin
+  Entry.Release;
+ end;
+end;
+
+// With no agreement, the configured channel behaves as an ordinary reliable ordered channel.
+function TRNLPeerChannel.IsSequenced:boolean;
+begin
+ result:=fSequencedChannel and fPeer.GetReliableSequenced;
+end;
+
+// The candidate is checked before any previous state is discarded.
+function TRNLPeerChannel.CanEnqueue(const aSize:TRNLUInt64):boolean;
+var Count:TRNLSizeInt;
+    Bytes:TRNLUInt64;
+begin
+ Count:=fBudget.fCount;
+ Bytes:=fBudget.fBytes;
+
+ // A regular reliable message is irrevocable once its first sequence number has been assigned.
+ if IsSequenced or (fReplacePendingMessages and (self is TRNLPeerUnreliableChannel)) then begin
+  Count:=0;
+  Bytes:=0;
+ end else if fReplacePendingMessages then begin
+  dec(Count,fOutgoingMessageQueue.Count);
+  dec(Bytes,fBudget.fQueuedBytes);
+ end;
+
+ result:=((fMaximumOutgoingMessages<=0) or (Count<fMaximumOutgoingMessages)) and
+         ((fMaximumOutgoingBytes=0) or
+          ((aSize<=fMaximumOutgoingBytes) and (Bytes<=(fMaximumOutgoingBytes-aSize))));
+end;
+
+// Admission and replacement are atomic with respect to the host service loop.
+function TRNLPeerChannel.Enqueue(const aMessage:TRNLMessage):boolean;
+var Entry:TRNLPeerOutgoingMessage;
+    Age:TRNLUInt32;
+    PreviousCount:TRNLSizeInt;
+begin
+ result:=CanEnqueue(aMessage.fDataLength);
+ if not result then begin
+  inc(fRejectedMessages);
+  exit;
+ end;
+
+ // Once admitted, the new state takes the place of any unsent predecessor.
+ PreviousCount:=fBudget.fCount;
+ if IsSequenced or fReplacePendingMessages then begin
+  ClearPending;
+  if IsSequenced then begin
+   TRNLPeerReliableChannel(self).Supersede;
+  end else if self is TRNLPeerUnreliableChannel then begin
+   ClearScheduled;
+  end;
+  inc(fReplacedMessages,PreviousCount-fBudget.fCount);
+ end;
+
+ // The clock is sampled at enqueue time even if Service has not run for a while.
+ Entry:=TRNLPeerOutgoingMessage.Create(aMessage,fBudget);
+ try
+  if self is TRNLPeerUnreliableChannel then begin
+   Age:=GetMessageAge;
+   if Age>0 then begin
+    Entry.fDiscardableAfter:=fHost.fInstance.Time+Age;
+   end;
+  end;
+  fOutgoingMessageQueue.Enqueue(Entry);
+ except
+  Entry.Release;
+  raise;
+ end;
+end;
+
+// The caller retains its reference on both success and failure.
+function TRNLPeerChannel.TrySendMessage(const aMessage:TRNLMessage):boolean;
+begin
+ result:=assigned(aMessage) and (aMessage.fDataLength>0) and
+         (aMessage.fDataLength<=fHost.fMaximumMessageSize) and
+         ((not (self is TRNLPeerReliableChannel)) or
+          (aMessage.fDataLength<=TRNLPeerReliableChannel(self).GetMaximumFragmentedMessageSize));
+ if result then begin
+  result:=Enqueue(aMessage);
+ end else begin
+  inc(fRejectedMessages);
+ end;
+end;
+
+// A full queue rejects the send before allocating or copying the payload.
+function TRNLPeerChannel.TrySendMessageData(const aData:TRNLPointer;const aDataLength:TRNLUInt32;
+                                            const aFlags:TRNLMessageFlags):boolean;
+var Message:TRNLMessage;
+begin
+ if (not assigned(aData)) or (aDataLength=0) or (aDataLength>fHost.fMaximumMessageSize) or
+    (not CanEnqueue(aDataLength)) then begin
+  inc(fRejectedMessages);
+  result:=false;
+  exit;
+ end;
+ Message:=TRNLMessage.CreateFromMemory(aData,aDataLength,aFlags);
+ try
+  result:=TrySendMessage(Message);
+ finally
+  Message.DecRef;
+ end;
+end;
+
+// Legacy sends retain deferred size checking unless the caller opted into admission or replacement.
 procedure TRNLPeerChannel.SendMessage(const aMessage:TRNLMessage);
 begin
- try
-  aMessage.IncRef;
- finally
-  fOutgoingMessageQueue.Enqueue(aMessage);
+ if fReplacePendingMessages or IsSequenced or (fMaximumOutgoingMessages>0) or (fMaximumOutgoingBytes>0) then begin
+  if not TrySendMessage(aMessage) then begin
+   inc(fHost.fTotalDroppedOutgoingMessages);
+  end;
+ end else begin
+  Enqueue(aMessage);
  end;
 end;
 
@@ -47303,13 +47733,112 @@ begin
 
 end;
 
+// Generation numbers occupy a trailer on each data and acknowledgment block in the new mode.
+function TRNLPeerReliableChannel.GenerationSize:TRNLSizeUInt;
+begin
+ if IsSequenced then begin
+  result:=SizeOf(TRNLUInt64);
+ end else begin
+  result:=0;
+ end;
+end;
+
+// Each generation owns its own fragment window. The trailer keeps delayed packets out of a reused slot.
+procedure TRNLPeerReliableChannel.TagGeneration(const aPacket:TRNLPeerBlockPacket;const aGeneration:TRNLUInt64);
+var Position:TRNLSizeUInt;
+begin
+ if IsSequenced then begin
+  Position:=aPacket.fBlockPacketDataLength;
+  inc(aPacket.fBlockPacketDataLength,SizeOf(TRNLUInt64));
+  SetLength(aPacket.fBlockPacketData,aPacket.fBlockPacketDataLength);
+  TRNLMemoryAccess.StoreLittleEndianUInt64(aPacket.fBlockPacketData[Position],aGeneration);
+  aPacket.fBlockPacket.Channel.PayloadDataLength:=TRNLEndianness.HostToLittleEndian16(aPacket.fBlockPacketDataLength);
+ end;
+end;
+
+// Superseded fragments leave the scheduler, resend list and acknowledgment window together.
+procedure TRNLPeerReliableChannel.Supersede;
+var Slot:PRNLPeerBlockPacket;
+    Packet:TRNLPeerBlockPacket;
+    Index:TRNLSizeInt;
+begin
+ ClearScheduled;
+ while fOutgoingBlockPacketQueue.Dequeue(Packet) do begin
+  Packet.DecRef;
+ end;
+
+ // A single state always starts at fragment zero, so only the used prefix needs clearing.
+ for Index:=0 to TRNLSizeInt(fOutgoingBlockPacketSequenceNumber.fValue)-1 do begin
+  Slot:=@fOutgoingBlockPackets[Index];
+  if assigned(Slot^) then begin
+   Slot^.Remove;
+   Slot^.DecRef;
+   Slot^:=nil;
+  end;
+  fIncomingAcknowledgements[Index]:=-1;
+ end;
+ fOutgoingBlockPacketSequenceNumber:=0;
+ fIncomingAcknowledgementSequenceNumber:=0;
+ fOutgoingMessageBlockPacketSequenceNumber:=0;
+end;
+
+// A newer state can start with any fragment. Old acknowledgments and duplicate generations cannot
+// advance its window or revive a partially assembled predecessor.
+function TRNLPeerReliableChannel.AcceptGeneration(const aPacket:TRNLPeerBlockPacket):boolean;
+var Generation:TRNLUInt64;
+    Index:TRNLSizeInt;
+    Ordered:TRNLPeerReliableOrderedChannel;
+    Command:TRNLUInt8;
+begin
+ result:=false;
+ if aPacket.fBlockPacketDataLength<(SizeOf(TRNLUInt64)+SizeOf(TRNLPeerReliableChannelPacketHeader)) then begin
+  exit;
+ end;
+ dec(aPacket.fBlockPacketDataLength,SizeOf(TRNLUInt64));
+ Generation:=TRNLMemoryAccess.LoadLittleEndianUInt64(aPacket.fBlockPacketData[aPacket.fBlockPacketDataLength]);
+ Command:=aPacket.fBlockPacket.Channel.Header.TypeAndSubtype shr 4;
+ if (Generation=0) or (Command>TRNLUInt8(RNL_PEER_RELIABLE_CHANNEL_COMMAND_TYPE_ACKNOWLEDGEMENTS)) then begin
+  exit;
+ end;
+
+ // Acknowledgments refer to the outgoing direction only.
+ if Command>=TRNLUInt8(RNL_PEER_RELIABLE_CHANNEL_COMMAND_TYPE_ACKNOWLEDGEMENT) then begin
+  result:=Generation=fOutgoingGeneration;
+  exit;
+ end;
+ if Generation<fIncomingGeneration then begin
+  exit;
+ end;
+
+ // A replacement discards buffered out-of-order fragments and any contiguous prefix.
+ if Generation>fIncomingGeneration then begin
+  for Index:=0 to High(fIncomingBlockPackets) do begin
+   if assigned(fIncomingBlockPackets[Index]) then begin
+    fIncomingBlockPackets[Index].DecRef;
+    fIncomingBlockPackets[Index]:=nil;
+   end;
+  end;
+  Ordered:=TRNLPeerReliableOrderedChannel(self);
+  if assigned(Ordered.fIncomingMessageReceiveBufferData) then begin
+   FreeMem(Ordered.fIncomingMessageReceiveBufferData);
+   Ordered.fIncomingMessageReceiveBufferData:=nil;
+  end;
+  Ordered.fIncomingMessageLength:=0;
+  Ordered.fIncomingReceivedMessageDataLength:=0;
+  fIncomingBlockPacketSequenceNumber:=0;
+  fOutgoingAcknowledgementQueue.Clear;
+  fIncomingGeneration:=Generation;
+ end;
+ result:=true;
+end;
+
 function TRNLPeerReliableChannel.GetMaximumUnfragmentedMessageSize:TRNLSizeUInt;
 begin
  result:=fPeer.fMTU-(RNL_IP_HEADER_SIZE+
                      RNL_UDP_HEADER_SIZE+
                      SizeOf(TRNLProtocolNormalPacketHeader)+
                      SizeOf(TRNLProtocolBlockPacketChannel)+
-                     SizeOf(TRNLPeerReliableChannelShortMessagePacketHeader));
+                     SizeOf(TRNLPeerReliableChannelShortMessagePacketHeader)+GenerationSize);
 end;
 
 function TRNLPeerReliableChannel.GetCountPendingOutgoing:TRNLSizeInt;
@@ -47322,15 +47851,20 @@ begin
 end;
 
 function TRNLPeerReliableChannel.GetMaximumFragmentedMessageSize:TRNLSizeUInt;
+var Window:TRNLSizeUInt;
 begin
  // One block packet per fragment, and all fragments of one message are created in a single
  // dispatching round, so the whole message has to fit into the send window at once
- result:=TRNLSizeUInt(fHost.fReliableChannelBlockPacketWindowSize)*
+ Window:=fHost.fReliableChannelBlockPacketWindowSize;
+ if IsSequenced and (Window>TRNLSizeUInt(High(TRNLInt16))) then begin
+  Window:=TRNLSizeUInt(High(TRNLInt16));
+ end;
+ result:=Window*
          (fPeer.fMTU-(RNL_IP_HEADER_SIZE+
                       RNL_UDP_HEADER_SIZE+
                       SizeOf(TRNLProtocolNormalPacketHeader)+
                       SizeOf(TRNLProtocolBlockPacketChannel)+
-                      SizeOf(TRNLPeerReliableChannelLongMessagePacketHeader)));
+                      SizeOf(TRNLPeerReliableChannelLongMessagePacketHeader)+GenerationSize));
 end;
 
 procedure TRNLPeerReliableChannel.DispatchOutgoingBlockPacketsTimeout;
@@ -47371,7 +47905,7 @@ begin
     // 155 sent in one bottleneck run, and 164 per cent of something cannot be lost. Counting both
     // where the fate is known also keeps them in the same window, which counting at the send and
     // at the timeout never could - those are a round trip apart.
-    if BlockPacket.fCountSendAttempts=1 then begin
+    if (BlockPacket.fCountSendAttempts=1) and (not fPeer.GetDatagramAcks) then begin
      inc(fPeer.fCountFlightResolvedPackets);
      inc(fPeer.fCountFlightLostPackets);
     end;
@@ -47393,7 +47927,7 @@ begin
    // this packet, and the acknowledgement of the earlier attempt can arrive at any moment
    BlockPacket.IncRef;
 
-   fPeer.fOutgoingBlockPackets.EnqueueAtFront(BlockPacket);
+   QueueData(BlockPacket,true);
 
   end;
 
@@ -47425,7 +47959,7 @@ begin
                                           RNL_UDP_HEADER_SIZE+
                                           SizeOf(TRNLProtocolNormalPacketHeader)+
                                           SizeOf(TRNLProtocolBlockPacketChannel)+
-                                          SizeOf(TRNLPeerReliableChannelAcknowledgementPacketHeader))) shl 3;
+                                          SizeOf(TRNLPeerReliableChannelAcknowledgementPacketHeader)+GenerationSize)) shl 3;
 
  // Note that one acknowledgement per block packet would also work here, and it used to be an
  // alternative implementation of exactly that shape, but it costs one block packet per
@@ -47505,6 +48039,7 @@ begin
      BlockPacket.fPendingResendOutgoingBlockPacketsList:=nil; // No resend timeout
 
     finally
+     TagGeneration(BlockPacket,fIncomingGeneration);
      fPeer.fOutgoingBlockPackets.Enqueue(BlockPacket);
     end;
 
@@ -47532,6 +48067,7 @@ begin
      BlockPacket.fPendingResendOutgoingBlockPacketsList:=nil; // No resend timeout
 
     finally
+     TagGeneration(BlockPacket,fIncomingGeneration);
      fPeer.fOutgoingBlockPackets.Enqueue(BlockPacket);
     end;
 
@@ -47545,6 +48081,7 @@ end;
 
 procedure TRNLPeerReliableChannel.DispatchOutgoingMessageBlockPackets;
 var Message:TRNLMessage;
+    Entry:TRNLPeerOutgoingMessage;
     MaximumShortMessageBlockPacketSize,
     MaximumLongMessageBlockPacketSize,
     MessagePartLength,
@@ -47565,17 +48102,28 @@ begin
                                                  RNL_UDP_HEADER_SIZE+
                                                  SizeOf(TRNLProtocolNormalPacketHeader)+
                                                  SizeOf(TRNLProtocolBlockPacketChannel)+
-                                                 SizeOf(TRNLPeerReliableChannelShortMessagePacketHeader));
+                                                 SizeOf(TRNLPeerReliableChannelShortMessagePacketHeader)+GenerationSize);
 
  MaximumLongMessageBlockPacketSize:=fPeer.fMTU-(RNL_IP_HEADER_SIZE+
                                                 RNL_UDP_HEADER_SIZE+
                                                 SizeOf(TRNLProtocolNormalPacketHeader)+
                                                 SizeOf(TRNLProtocolBlockPacketChannel)+
-                                                SizeOf(TRNLPeerReliableChannelLongMessagePacketHeader));
+                                                SizeOf(TRNLPeerReliableChannelLongMessagePacketHeader)+GenerationSize);
 
  MaxPacketsToSend:=TRNLSizeInt(fHost.fReliableChannelBlockPacketWindowSize)-TRNLSequenceNumber.Difference(fOutgoingBlockPacketSequenceNumber,fIncomingAcknowledgementSequenceNumber);
 
- while fOutgoingMessageQueue.Peek(Message) do begin
+ // Sends made during the handshake may predate selection of the actual channel mode.
+ if IsSequenced then begin
+  while fOutgoingMessageQueue.Count>1 do begin
+   fOutgoingMessageQueue.Dequeue(Entry);
+   Entry.Release;
+   inc(fReplacedMessages);
+  end;
+  inc(fOutgoingGeneration);
+ end;
+
+ while fOutgoingMessageQueue.Peek(Entry) do begin
+  Message:=Entry.fMessage;
 
   // A message needing more block packets than the send window has slots can never be sent,
   // because all of its fragments are created in a single dispatching round. Without the
@@ -47630,18 +48178,20 @@ begin
        dec(MaxPacketsToSend);
 
       finally
+       BlockPacket.Attach(Entry);
+       TagGeneration(BlockPacket,fOutgoingGeneration);
        fOutgoingBlockPacketQueue.Enqueue(BlockPacket);
       end;
 
      finally
-      Message.DecRef;
+      Entry.FinishPacketization;
      end;
 
     end;
 
    end else begin
 
-    if MaxPacketsToSend<((Message.fDataLength+(MaximumLongMessageBlockPacketSize-1)) div MaximumLongMessageBlockPacketSize) then begin
+    if MaxPacketsToSend<TRNLSizeInt(((Message.fDataLength-1) div MaximumLongMessageBlockPacketSize)+1) then begin
 
      break;
 
@@ -47688,6 +48238,8 @@ begin
         dec(MaxPacketsToSend);
 
        finally
+        BlockPacket.Attach(Entry);
+        TagGeneration(BlockPacket,fOutgoingGeneration);
         fOutgoingBlockPacketQueue.Enqueue(BlockPacket);
        end;
 
@@ -47698,7 +48250,7 @@ begin
       inc(fOutgoingMessageNumber);
 
      finally
-      Message.DecRef;
+      Entry.FinishPacketization;
      end;
 
     end;
@@ -47715,9 +48267,7 @@ begin
 
    finally
 
-    if assigned(Message) then begin
-     Message.DecRef;
-    end;
+    Entry.Release;
 
    end;
 
@@ -47772,7 +48322,7 @@ begin
      // its own. Without it the queue holds a bare pointer, and an acknowledgement arriving
      // while the packet still waits in the queue frees it underneath
      BlockPacket.IncRef;
-     fPeer.fOutgoingBlockPackets.Enqueue(BlockPacket);
+     QueueData(BlockPacket);
 
     finally
 
@@ -47815,10 +48365,12 @@ begin
      // Acknowledged, so these bytes demonstrably got through, which is what the delivery rate is
      // made of. Counted here and not where the datagram was sent, because being sent is exactly
      // what does not prove anything about the capacity of the path
-     fPeer.fDeliveryRateTracker.AddUnits(IndirectBlockPacket^.Size);
+     if not fPeer.GetDatagramAcks then begin
+      fPeer.fDeliveryRateTracker.AddUnits(IndirectBlockPacket^.Size);
+     end;
      // Settled, and settled well. Only where it never timed out, because one which did was already
      // counted the moment it was declared lost - each packet enters the denominator exactly once.
-     if IndirectBlockPacket^.fCountSendAttempts=1 then begin
+     if (IndirectBlockPacket^.fCountSendAttempts=1) and (not fPeer.GetDatagramAcks) then begin
       inc(fPeer.fCountFlightResolvedPackets);
      end;
      IndirectBlockPacket^.Remove;
@@ -47876,6 +48428,10 @@ var BlockPacketDataPosition:TRNLSizeUInt;
     IndirectBlockPacket:PRNLPeerBlockPacket;
     ChannelCommandType:TRNLPeerReliableChannelCommandType;
 begin
+
+ if IsSequenced and (not AcceptGeneration(aBlockPacket)) then begin
+  exit;
+ end;
 
  BlockPacketDataPosition:=0;
 
@@ -48000,7 +48556,10 @@ end;
 destructor TRNLPeerReliableOrderedChannel.Destroy;
 begin
 
- fIncomingMessageReceiveBufferData:=nil;
+ if assigned(fIncomingMessageReceiveBufferData) then begin
+  FreeMem(fIncomingMessageReceiveBufferData);
+  fIncomingMessageReceiveBufferData:=nil;
+ end;
 
  inherited Destroy;
 
@@ -48381,6 +48940,7 @@ end;
 
 procedure TRNLPeerUnreliableChannel.DispatchOutgoingBlockPackets;
 var Message:TRNLMessage;
+    Entry:TRNLPeerOutgoingMessage;
     ShortMessageHeaderSize,
     LongMessageHeaderSize,
     MaximumShortMessageBlockPacketSize,
@@ -48418,11 +48978,16 @@ begin
  MaxBlockPacketsToSend:=fHost.fMaximumUnreliableBlockPacketsPerDispatch;
 
  while ((MaxBlockPacketsToSend=0) or (CountBlockPacketsSent<MaxBlockPacketsToSend)) and
-       fOutgoingMessageQueue.Peek(Message) do begin
+       fOutgoingMessageQueue.Dequeue(Entry) do begin
 
-  fOutgoingMessageQueue.Dequeue;
+  Message:=Entry.fMessage;
 
   try
+
+   if (Entry.fDiscardableAfter.Value<>0) and (fHost.fTime>=Entry.fDiscardableAfter) then begin
+    inc(fHost.fTotalDiscardedStaleOutgoingBlockPackets);
+    continue;
+   end;
 
    if (Message.fDataLength>0) and (Message.fDataLength<=fHost.fMaximumMessageSize) then begin
 
@@ -48447,12 +49012,8 @@ begin
            Message.fDataLength);
 
      finally
-      // Unreliable, so it is worth exactly as long as it is fresh. Under pacing this packet can
-      // wait in the queue, and stale game state is worse than no game state
-      if fHost.fMaximumOutgoingUnreliableMessageAge>0 then begin
-       BlockPacket.fDiscardableAfter:=fHost.fTime+fHost.fMaximumOutgoingUnreliableMessageAge;
-      end;
-      fPeer.fOutgoingBlockPackets.Enqueue(BlockPacket);
+      BlockPacket.Attach(Entry);
+      QueueData(BlockPacket);
       inc(CountBlockPacketsSent);
      end;
 
@@ -48485,11 +49046,8 @@ begin
             MessagePartLength);
 
       finally
-       // Same reason as for the short message above
-       if fHost.fMaximumOutgoingUnreliableMessageAge>0 then begin
-        BlockPacket.fDiscardableAfter:=fHost.fTime+fHost.fMaximumOutgoingUnreliableMessageAge;
-       end;
-       fPeer.fOutgoingBlockPackets.Enqueue(BlockPacket);
+       BlockPacket.Attach(Entry);
+       QueueData(BlockPacket);
        inc(CountBlockPacketsSent);
       end;
 
@@ -48504,7 +49062,7 @@ begin
    end;
 
   finally
-   Message.DecRef;
+   Entry.FinishPacketization;
   end;
 
  end;
@@ -49399,6 +49957,10 @@ begin
    RNL_PEER_RELIABLE_ORDERED_CHANNEL:begin
     fChannels.Add(TRNLPeerReliableOrderedChannel.Create(self,ChannelNumber));
    end;
+   RNL_PEER_RELIABLE_SEQUENCED_CHANNEL:begin
+    fChannels.Add(TRNLPeerReliableOrderedChannel.Create(self,ChannelNumber));
+    fChannels[ChannelNumber].fSequencedChannel:=true;
+   end;
    RNL_PEER_RELIABLE_UNORDERED_CHANNEL:begin
     fChannels.Add(TRNLPeerReliableUnorderedChannel.Create(self,ChannelNumber));
    end;
@@ -49532,6 +50094,7 @@ end;
 procedure TRNLPeer.UpdateCongestionControl;
 var Rate,Ceiling,DeliveryCeiling,Delay,Capacity,QueuedBits:TRNLInt64;
     LossPercent,HighDelay:TRNLInt64;
+    Elapsed,Demand:TRNLInt64;
 begin
 
  if not fHost.fCongestionControl then begin
@@ -49568,8 +50131,12 @@ begin
   LossPercent:=0;
  end;
 
- // What the path demonstrably delivers, in bits per second, or zero while nothing has come back yet
- if GetMaximumDeliveryRate>0 then begin
+ // Without datagram feedback, reliable acknowledgments measure only a fraction of mixed traffic.
+ // This holdoff covers the observation window without treating unconfirmed sends as deliveries.
+ if (GetMaximumDeliveryRate>0) and
+    (GetDatagramAcks or (fLastUnreliableSend.Value=0) or
+     (TRNLTime.RelativeDifference(fHost.fTime,fLastUnreliableSend)>=
+      (RNL_PEER_MAXIMUM_DELIVERY_RATE_INTERVALS*RNL_PEER_MAXIMUM_DELIVERY_RATE_INTERVAL))) then begin
   DeliveryCeiling:=(TRNLInt64(GetMaximumDeliveryRate)*8*RNL_PEER_CONGESTION_CONTROL_DELIVERY_HEADROOM_PERCENT) div 100;
  end else begin
   DeliveryCeiling:=0;
@@ -49646,7 +50213,14 @@ begin
   // lowers the delivery rate again. That spiral is what pinned this controller to its floor in three
   // out of four bottlenecks on the first attempt
   if (DeliveryCeiling>0) and (Rate>DeliveryCeiling) then begin
-   Rate:=DeliveryCeiling;
+   Rate:=Max(TRNLInt64(fCongestionControlRate),DeliveryCeiling);
+  end;
+  // Idle flights and application-limited snapshots give no reason to probe ever faster. Sent
+  // bytes bound the size of an increase only. They never enter the delivery estimate.
+  if GetDatagramAcks or (DeliveryCeiling=0) then begin
+   Elapsed:=Max(TRNLInt64(1),TRNLTime.RelativeDifference(fHost.fTime,fFlightStartTime));
+   Demand:=(fFlightSentBytes*80*RNL_PEER_CONGESTION_CONTROL_DELIVERY_HEADROOM_PERCENT) div Elapsed;
+   Rate:=Min(Rate,Max(TRNLInt64(fCongestionControlRate),Demand));
   end;
  end;
 
@@ -49740,10 +50314,11 @@ begin
   fCountLastFlightLostPackets:=fCountFlightLostPackets;
   fCountFlightResolvedPackets:=0;
   fCountFlightLostPackets:=0;
-  fFlightStartTime:=fHost.fTime;
   // Once per flight, which is once per round trip time: the fastest cadence at which the effect of
   // the previous adjustment can possibly have come back
   UpdateCongestionControl;
+  fFlightSentBytes:=0;
+  fFlightStartTime:=fHost.fTime;
  end;
 
 end;
@@ -50257,7 +50832,8 @@ begin
        if fProtocolFallbackPending and (fHost.fTime>=fProtocolFallbackTimeout) then begin
         fProtocolFallbackPending:=false;
         fTranscriptBinding:=false;
-        fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolVersion:=fHost.ProtocolVersionForTranscriptBinding(false);
+        fPendingConnectionHandshakeSendData.fHandshakePacket.Header.
+         ProtocolVersion:=fHost.WireProtocolVersion(false,fHost.OfferedExtensions);
        end;
        fPendingConnectionHandshakeSendData.Send;
       end else begin
@@ -50533,8 +51109,80 @@ begin
 
 end;
 
+// A change of scheduling policy takes effect immediately, including for a paced backlog. Only
+// original application data and retransmissions carry a reservation. Control blocks stay in order.
+procedure TRNLPeer.EnableScheduling;
+var Index:TRNLSizeInt;
+    Packet:TRNLPeerBlockPacket;
+    Number:TRNLUInt8;
+begin
+ if not fScheduleChannels then begin
+  fScheduleChannels:=true;
+  for Index:=1 to fOutgoingBlockPackets.Count do begin
+   fOutgoingBlockPackets.Dequeue(Packet);
+   if assigned(Packet.fReservation) then begin
+    Number:=Packet.fBlockPacket.Channel.ChannelNumber;
+    if (Number<fCountChannels) and (fChannels[Number].fBudget=Packet.fReservation.fBudget) then begin
+     fChannels[Number].QueueData(Packet);
+     continue;
+    end;
+   end;
+   fOutgoingBlockPackets.Enqueue(Packet);
+  end;
+ end;
+end;
+
+// Control traffic and the original FIFO have precedence. Each active channel at the best priority
+// receives a byte quantum per round, carrying any remainder into its next turn.
+function TRNLPeer.NextOutgoingQueue(out aChannel:TRNLPeerChannel):TRNLPeerBlockPacketQueue;
+var Channel:TRNLPeerChannel;
+    Packet:TRNLPeerBlockPacket;
+    Best:TRNLUInt16;
+    Index:TRNLSizeInt;
+begin
+ result:=fOutgoingBlockPackets;
+ aChannel:=nil;
+ if (not result.IsEmpty) or (fScheduledCount=0) then begin
+  exit;
+ end;
+
+ // Priorities are reconsidered at every block boundary, including after a pacing delay.
+ Best:=High(TRNLUInt16);
+ for Channel in fChannels do begin
+  if assigned(Channel.fScheduled) and (not Channel.fScheduled.IsEmpty) and (Channel.fPriority<Best) then begin
+   Best:=Channel.fPriority;
+  end;
+ end;
+
+ // A failed attempt to fit the next block into a partial datagram spends no credit.
+ repeat
+  for Index:=1 to fChannels.Count do begin
+   if fScheduleCursor>=fChannels.Count then begin
+    fScheduleCursor:=0;
+   end;
+   Channel:=fChannels[fScheduleCursor];
+   if (Channel.fPriority=Best) and assigned(Channel.fScheduled) and Channel.fScheduled.Peek(Packet) and
+      (Channel.fDeficit>=TRNLInt64(Packet.Size)) then begin
+    aChannel:=Channel;
+    result:=Channel.fScheduled;
+    exit;
+   end;
+   inc(fScheduleCursor);
+  end;
+
+  // An MTU shrink may leave an older fragment larger than one quantum.
+  for Channel in fChannels do begin
+   if (Channel.fPriority=Best) and assigned(Channel.fScheduled) and (not Channel.fScheduled.IsEmpty) then begin
+    inc(Channel.fDeficit,TRNLInt64(Channel.fWeight)*TRNLInt64(fMTU));
+   end;
+  end;
+ until false;
+end;
+
 function TRNLPeer.DispatchOutgoingBlockPackets(var aOutgoingPacketBuffer:TRNLOutgoingPacketBuffer):boolean;
 var OutgoingBlockPacket:TRNLPeerBlockPacket;
+    Queue:TRNLPeerBlockPacketQueue;
+    Channel:TRNLPeerChannel;
     MaximumBlockPacketSize:TRNLSizeUInt;
     IsOversized:boolean;
     KeepAliveWindowItem:PRNLPeerKeepAliveWindowItem;
@@ -50548,7 +51196,11 @@ begin
 
  // Every path through this loop body either consumes the peeked block packet or leaves the
  // loop, so that a block packet can never block this queue indefinitely
- while fOutgoingBlockPackets.Peek(OutgoingBlockPacket) do begin
+ while true do begin
+  Queue:=NextOutgoingQueue(Channel);
+  if not Queue.Peek(OutgoingBlockPacket) then begin
+   break;
+  end;
 
   // Acknowledged while it was waiting here, so there is nothing left to send, or grown too old to
   // be worth sending. Either way it is taken off the queue and released without touching the
@@ -50557,8 +51209,14 @@ begin
   if OutgoingBlockPacket.fCancelled or
      ((OutgoingBlockPacket.fDiscardableAfter.Value<>0) and
       (fHost.fTime>=OutgoingBlockPacket.fDiscardableAfter)) then begin
-   if not fOutgoingBlockPackets.Dequeue then begin
+   if not Queue.Dequeue then begin
     break;
+   end;
+   if assigned(Channel) then begin
+    dec(fScheduledCount);
+    if Queue.IsEmpty then begin
+     Channel.fDeficit:=0;
+    end;
    end;
    if not OutgoingBlockPacket.fCancelled then begin
     inc(fHost.fTotalDiscardedStaleOutgoingBlockPackets);
@@ -50603,8 +51261,26 @@ begin
 
   end;
 
-  if not fOutgoingBlockPackets.Dequeue then begin
+  if not Queue.Dequeue then begin
    break;
+  end;
+
+  // Only actual payload consumes a channel's share. Empty queues cannot bank idle credit.
+  if assigned(Channel) then begin
+   dec(fScheduledCount);
+   if Queue.IsEmpty then begin
+    Channel.fDeficit:=0;
+   end else begin
+    dec(Channel.fDeficit,OutgoingBlockPacket.Size);
+   end;
+  end;
+  if OutgoingBlockPacket.fBlockPacket.Header.TypeAndSubtype<>
+     TRNLUInt8(RNL_PROTOCOL_BLOCK_PACKET_TYPE_DATAGRAM_ACK) then begin
+   fAckEliciting:=true;
+  end;
+  if assigned(OutgoingBlockPacket.fReservation) and
+     (not assigned(OutgoingBlockPacket.fPendingResendOutgoingBlockPacketsList)) then begin
+   fContainsUnreliable:=true;
   end;
 
   try
@@ -50960,15 +51636,165 @@ begin
  fHost.fNextPeerEventTime:=TRNLTime.Minimum(fHost.fNextPeerEventTime,fHost.fTime+fHost.fConnectionTimeout);
 end;
 
-procedure TRNLPeer.DispatchIncomingPacket(const aPayloadData;const aPayloadDataLength:TRNLSizeUInt;const aSentTime:TRNLUInt64);
+// The peer properties describe the actual negotiated connection.
+function TRNLPeer.GetDatagramAcks:boolean;
+begin
+ result:=(fExtensions and RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK)<>0;
+end;
+
+// The generation trailer is legal only on a mutually supported sequenced channel.
+function TRNLPeer.GetReliableSequenced:boolean;
+begin
+ result:=(fExtensions and RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED)<>0;
+end;
+
+// Each successful send consumes one bounded history slot. Local socket errors never enter the sample.
+procedure TRNLPeer.RecordDatagram(const aSequence:TRNLUInt64;const aSize:TRNLUInt32);
+var Slot:^TRNLSentDatagram;
+begin
+ if length(fSentDatagrams)=0 then begin
+  SetLength(fSentDatagrams,RNL_DATAGRAM_HISTORY_SIZE);
+  fOldestDatagram:=aSequence;
+ end;
+ Slot:=@fSentDatagrams[aSequence and (RNL_DATAGRAM_HISTORY_SIZE-1)];
+ Slot^.SequenceNumber:=aSequence;
+ Slot^.SentTime:=fHost.fTime;
+ Slot^.Size:=aSize;
+ if (aSequence-fOldestDatagram)>=RNL_DATAGRAM_HISTORY_SIZE then begin
+  fOldestDatagram:=(aSequence-RNL_DATAGRAM_HISTORY_SIZE)+1;
+ end;
+end;
+
+// A missing bit can reflect reordering. Only a timeout settles it as a loss. The datagram history
+// has no references to reliable fragments and can never trigger a retransmission.
+procedure TRNLPeer.ExpireDatagrams;
+var Slot:^TRNLSentDatagram;
+    Timeout:TRNLInt64;
+begin
+ if length(fSentDatagrams)=0 then begin
+  exit;
+ end;
+ Timeout:=Max(TRNLInt64(250),TRNLInt64(fRetransmissionTimeout shr 31));
+ while fOldestDatagram<fOutgoingEncryptedPacketSequenceNumber do begin
+  Slot:=@fSentDatagrams[fOldestDatagram and (RNL_DATAGRAM_HISTORY_SIZE-1)];
+  if (Slot^.Size<>0) and (Slot^.SequenceNumber=fOldestDatagram) then begin
+   if TRNLTime.RelativeDifference(fHost.fTime,Slot^.SentTime)<Timeout then begin
+    break;
+   end;
+   Slot^.Size:=0;
+   if TRNLTime.RelativeDifference(fHost.fTime,fHost.fPreviousTime)<Timeout then begin
+    inc(fLostDatagrams);
+    inc(fCountFlightResolvedPackets);
+    inc(fCountFlightLostPackets);
+   end;
+  end;
+  inc(fOldestDatagram);
+ end;
+end;
+
+// A snapshot is queued before the next shift would lose an unreported bit.
+procedure TRNLPeer.ReceiveDatagram(const aSequence:TRNLUInt64);
+var Distance:TRNLUInt64;
+begin
+ if aSequence>fLargestReceived then begin
+  if fAckPending and ((aSequence-fFirstPendingAck)>=RNL_DATAGRAM_ACK_BITS) then begin
+   QueueDatagramAck;
+  end;
+  Distance:=aSequence-fLargestReceived;
+  if Distance>=RNL_DATAGRAM_ACK_BITS then begin
+   fReceivedBits:=0;
+  end else begin
+   fReceivedBits:=fReceivedBits shl Distance;
+  end;
+  fLargestReceived:=aSequence;
+ end;
+
+ // Out-of-order packets inside the window fill gaps even after a previous report.
+ Distance:=fLargestReceived-aSequence;
+ if Distance<RNL_DATAGRAM_ACK_BITS then begin
+  fReceivedBits:=fReceivedBits or (TRNLUInt64(1) shl Distance);
+  if (not fAckPending) or (aSequence<fFirstPendingAck) then begin
+   fFirstPendingAck:=aSequence;
+  end;
+  fAckPending:=true;
+ end else begin
+  // A late packet beyond the current bitmap still deserves feedback. An isolated report leaves
+  // the recent history intact and cannot acknowledge any intervening gap.
+  EnqueueDatagramAck(aSequence,1);
+ end;
+end;
+
+// A pure acknowledgment never elicits another one. The ordinary packet builder authenticates
+// the bitmap and may combine it with channel traffic.
+procedure TRNLPeer.EnqueueDatagramAck(const aLargest,aBits:TRNLUInt64);
+var Packet:TRNLPeerBlockPacket;
+begin
+ Packet:=TRNLPeerBlockPacket.Create(self);
+ Packet.fBlockPacket.Header.TypeAndSubtype:=ord(RNL_PROTOCOL_BLOCK_PACKET_TYPE_DATAGRAM_ACK);
+ Packet.fBlockPacket.DatagramAck.Largest:=TRNLEndianness.HostToLittleEndian64(aLargest);
+ Packet.fBlockPacket.DatagramAck.Bits:=TRNLEndianness.HostToLittleEndian64(aBits);
+ fOutgoingBlockPackets.EnqueueAtFront(Packet);
+end;
+
+// The next departure can carry all outstanding acknowledgments for the current bitmap.
+procedure TRNLPeer.QueueDatagramAck;
+begin
+ if fAckPending then begin
+  EnqueueDatagramAck(fLargestReceived,fReceivedBits);
+  fAckPending:=false;
+ end;
+end;
+
+// Full sequence numbers distinguish a delayed report from a reused ring entry. Clearing the size
+// makes overlapping bitmaps idempotent.
+procedure TRNLPeer.ProcessDatagramAck(const aAck:TRNLProtocolBlockPacketDatagramAck);
+var SequenceNumber,Bits:TRNLUInt64;
+    Slot:^TRNLSentDatagram;
+    Sampled:boolean;
+begin
+ SequenceNumber:=TRNLEndianness.LittleEndianToHost64(aAck.Largest);
+ Bits:=TRNLEndianness.LittleEndianToHost64(aAck.Bits);
+ if (length(fSentDatagrams)=0) or (SequenceNumber>=fOutgoingEncryptedPacketSequenceNumber) or
+    ((Bits and 1)=0) then begin
+  exit;
+ end;
+
+ // One RTT sample per report avoids overweighting a batch delayed at the receiver.
+ Sampled:=false;
+ while (Bits<>0) and (SequenceNumber>=fOldestDatagram) do begin
+  if (Bits and 1)<>0 then begin
+   Slot:=@fSentDatagrams[SequenceNumber and (RNL_DATAGRAM_HISTORY_SIZE-1)];
+   if (Slot^.Size<>0) and (Slot^.SequenceNumber=SequenceNumber) then begin
+    fDeliveryRateTracker.AddUnits(Slot^.Size);
+    Slot^.Size:=0;
+    inc(fAcknowledgedDatagrams);
+    inc(fCountFlightResolvedPackets);
+    if not Sampled then begin
+     UpdateRoundTripTime(TRNLTime.RelativeDifference(fHost.fTime,Slot^.SentTime));
+     Sampled:=true;
+    end;
+   end;
+  end;
+  if SequenceNumber=0 then begin
+   break;
+  end;
+  dec(SequenceNumber);
+  Bits:=Bits shr 1;
+ end;
+end;
+
+procedure TRNLPeer.DispatchIncomingPacket(const aPayloadData;const aPayloadDataLength:TRNLSizeUInt;
+                                          const aSentTime,aSequence:TRNLUInt64);
 var PayloadDataPosition,BlockPacketSize:TRNLSizeUInt;
     BlockPacket:PRNLProtocolBlockPacket;
     BlockPacketType:TRNLProtocolBlockPacketType;
     BlockPacketPayload:TRNLPointer;
     PeerBlockPacket:TRNLPeerBlockPacket;
+    NeedsAck:boolean;
 begin
 
  fLastReceivedDataTime:=fHost.fTime;
+ NeedsAck:=false;
 
  PayloadDataPosition:=0;
 
@@ -50988,6 +51814,15 @@ begin
    break;
   end;
   inc(PayloadDataPosition,BlockPacketSize);
+
+  if BlockPacketType=RNL_PROTOCOL_BLOCK_PACKET_TYPE_DATAGRAM_ACK then begin
+   if not GetDatagramAcks then begin
+    break;
+   end;
+   ProcessDatagramAck(BlockPacket^.DatagramAck);
+   continue;
+  end;
+  NeedsAck:=true;
 
   case BlockPacketType of
 
@@ -51127,6 +51962,9 @@ begin
 
  end;
 
+ if NeedsAck and GetDatagramAcks then begin
+  ReceiveDatagram(aSequence);
+ end;
 end;
 
 procedure TRNLPeer.DispatchIncomingPackets;
@@ -51329,7 +52167,8 @@ begin
 
     DispatchIncomingPacket(PayloadData^,
                            PayloadDataLength,
-                           SentTime);
+                           SentTime,
+                           EncryptedPacketSequenceNumber);
 
    finally
     PacketData:=nil;
@@ -51383,7 +52222,10 @@ begin
    break;
   end;
 
+  QueueDatagramAck;
+  fContainsUnreliable:=false;
   IsMTUProbe:=DispatchOutgoingMTUProbeBlockPackets(OutgoingPacketBuffer^);
+  fAckEliciting:=IsMTUProbe;
 
   if not IsMTUProbe then begin
 
@@ -51482,6 +52324,13 @@ begin
 
    if SendResult=RNL_NETWORK_SEND_RESULT_OK then begin
     fLastSentDataTime:=fHost.fTime;
+    inc(fFlightSentBytes,OutgoingPacketDataLength);
+    if fContainsUnreliable then begin
+     fLastUnreliableSend:=fHost.fTime;
+    end;
+    if GetDatagramAcks and fAckEliciting then begin
+     RecordDatagram(fOutgoingEncryptedPacketSequenceNumber-1,OutgoingPacketDataLength);
+    end;
    end;
 
   end else begin
@@ -51490,7 +52339,7 @@ begin
 
   end;
 
- until fOutgoingBlockPackets.IsEmpty;
+ until fOutgoingBlockPackets.IsEmpty and (fScheduledCount=0);
 
 end;
 
@@ -51550,6 +52399,8 @@ begin
  DispatchMTUProbe;
 
  DispatchIncomingPackets;
+
+ ExpireDatagrams;
 
  DispatchIncomingBlockPackets;
 
@@ -52676,7 +53527,8 @@ begin
 
  result.fPendingConnectionHandshakeSendData:=TRNLPeerPendingConnectionHandshakeSendData.Create(result);
  result.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- result.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(result.fTranscriptBinding);
+ result.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.
+  ProtocolVersion:=WireProtocolVersion(result.fTranscriptBinding,OfferedExtensions);
  result.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  result.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.PacketType:=TRNLInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_REQUEST));
  result.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionRequest.PeerID:=TRNLEndianness.HostToLittleEndian16(result.fLocalPeerID);
@@ -52691,8 +53543,7 @@ end;
 procedure TRNLHost.InitializeTranscript(out aTranscript:TRNLProtocolTranscript);
 begin
  FillChar(aTranscript,SizeOf(TRNLProtocolTranscript),#0);
- // Whenever a transcript is used at all, both sides are speaking the newer version, so this is a
- // constant rather than the negotiated value. See the declaration of TRNLProtocolTranscript.
+ // The challenge supplies the final selection of transport extensions.
  aTranscript.ProtocolVersion:=RNL_PROTOCOL_VERSION_TRANSCRIPT_BINDING;
  aTranscript.ProtocolID:=fProtocolID;
 end;
@@ -52708,13 +53559,60 @@ begin
 {$endif}
 end;
 
-function TRNLHost.ProtocolVersionForTranscriptBinding(const aTranscriptBinding:boolean):TRNLUInt64;
+// The two policies are independent. Off never advertises an extension.
+function TRNLHost.OfferedExtensions:TRNLUInt8;
 begin
- // Ready to be stored into a packet header, so already in wire byte order
- if aTranscriptBinding then begin
-  result:=TRNLEndianness.HostToLittleEndian64(RNL_PROTOCOL_VERSION_TRANSCRIPT_BINDING);
+ result:=0;
+ if fDatagramAckMode<>TRNLProtocolExtensionMode.Off then begin
+  result:=result or RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK;
+ end;
+ if fReliableSequencedMode<>TRNLProtocolExtensionMode.Off then begin
+  result:=result or RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED;
+ end;
+end;
+
+// Older endpoints see an ordinary ordered channel, including in the authenticated channel table.
+function TRNLHost.EffectiveChannelType(const aIndex:TRNLSizeInt;const aExtensions:TRNLUInt8):TRNLPeerChannelType;
+begin
+ result:=fChannelTypes[aIndex];
+ if (result=RNL_PEER_RELIABLE_SEQUENCED_CHANNEL) and
+    ((aExtensions and RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED)=0) then begin
+  result:=RNL_PEER_RELIABLE_ORDERED_CHANNEL;
+ end;
+end;
+
+// The tagged patch word carries the offer on the request and the intersection on the reply.
+function TRNLHost.WireProtocolVersion(const aBinding:boolean;const aExtensions:TRNLUInt8):TRNLUInt64;
+begin
+ if aBinding then begin
+  result:=RNL_PROTOCOL_VERSION_TRANSCRIPT_BINDING;
  end else begin
-  result:=TRNLEndianness.HostToLittleEndian64(RNL_PROTOCOL_VERSION);
+  result:=RNL_PROTOCOL_VERSION;
+ end;
+ if aExtensions<>0 then begin
+  result:=result or RNL_PROTOCOL_EXTENSION_TAG or aExtensions;
+ end;
+ result:=TRNLEndianness.HostToLittleEndian64(result);
+end;
+
+// The solved challenge also serves as associated data during authentication. Including the
+// selection here binds both ends to the same modes even on a connection without transcript signing.
+procedure RNLBindTransportExtensions(var aChallenge:TRNLConnectionChallenge;const aExtensions:TRNLUInt8);
+type // Canonical input for the extended challenge.
+     TInput=packed record
+      Challenge:TRNLConnectionChallenge;
+      Extensions:TRNLUInt8;
+     end;
+var Input:TInput;
+begin
+ if aExtensions<>0 then begin
+  Input.Challenge:=aChallenge;
+  Input.Extensions:=aExtensions;
+{$ifdef RNLUseBLAKE2B}
+  TRNLBLAKE2B.Process(aChallenge,Input,SizeOf(TInput));
+{$else}
+  TRNLSHA512.Process(aChallenge,Input,SizeOf(TInput));
+{$endif}
  end;
 end;
 
@@ -53623,7 +54521,8 @@ begin
  end;
 
  OutgoingPacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- OutgoingPacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(aConnectionCandidate^.fData^.fTranscriptBinding);
+ OutgoingPacket.Header.ProtocolVersion:=WireProtocolVersion(aConnectionCandidate^.fData^.fTranscriptBinding,
+                                                            aConnectionCandidate^.fData^.fExtensions);
  OutgoingPacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  OutgoingPacket.Header.PacketType:=TRNLUInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_CHALLENGE_REQUEST));
  OutgoingPacket.PeerID:=TRNLEndianness.HostToLittleEndian16(aConnectionCandidate^.fData^.fOutgoingPeerID);
@@ -53847,11 +54746,13 @@ begin
   // handshake. A responder never chooses this for itself, it only follows what the initiator
   // offered and what its own mode admits, which AcceptableProtocolVersion has already checked.
   ConnectionCandidate^.fData^.fTranscriptBinding:=fReceivedTranscriptBinding;
+  ConnectionCandidate^.fData^.fExtensions:=fReceivedExtensions;
 
   // The initiator half of the transcript, taken from the request itself. Written unconditionally
   // rather than only once, because a retransmitted request carries the same values anyway, and
   // touching only this half leaves the responder half below untouched.
-  ConnectionCandidate^.fData^.fTranscript.ProtocolVersion:=RNL_PROTOCOL_VERSION_TRANSCRIPT_BINDING;
+  ConnectionCandidate^.fData^.fTranscript.
+   ProtocolVersion:=TRNLEndianness.LittleEndianToHost64(WireProtocolVersion(true,fReceivedExtensions));
   ConnectionCandidate^.fData^.fTranscript.ProtocolID:=fProtocolID;
   ConnectionCandidate^.fData^.fTranscript.InitiatorPeerID:=TRNLEndianness.LittleEndianToHost16(aIncomingPacket^.PeerID);
   ConnectionCandidate^.fData^.fTranscript.InitiatorSalt:=TRNLEndianness.LittleEndianToHost64(aIncomingPacket^.OutgoingSalt);
@@ -53931,6 +54832,8 @@ begin
  // downwards here and both sides will follow, which is the documented weakness of that mode; in
  // REQUIRED the older version never gets this far, because AcceptableProtocolVersion turns it away.
  Peer.fTranscriptBinding:=fReceivedTranscriptBinding;
+ Peer.fExtensions:=fReceivedExtensions;
+ Peer.fTranscript.ProtocolVersion:=TRNLEndianness.LittleEndianToHost64(WireProtocolVersion(true,fReceivedExtensions));
  Peer.fProtocolFallbackPending:=false;
 
  // Whichever candidate answered first is the path this connection runs on. The fan out stops
@@ -53972,6 +54875,7 @@ begin
  GetMem(Peer.fConnectionChallengeResponse,SizeOf(TRNLConnectionChallenge));
 
  Peer.fConnectionChallengeResponse^:=aIncomingPacket^.Challenge;
+ RNLBindTransportExtensions(Peer.fConnectionChallengeResponse^,Peer.fExtensions);
 
  for Index:=1 to TRNLEndianness.LittleEndianToHost16(aIncomingPacket^.CountChallengeRepetitions) do begin
 {$ifdef RNLUseBLAKE2B}
@@ -53991,7 +54895,8 @@ begin
 
  Peer.fPendingConnectionHandshakeSendData:=TRNLPeerPendingConnectionHandshakeSendData.Create(Peer);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(Peer.fTranscriptBinding);
+ Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.
+  ProtocolVersion:=WireProtocolVersion(Peer.fTranscriptBinding,Peer.fExtensions);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.PacketType:=TRNLInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_CHALLENGE_RESPONSE));
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionChallengeResponse.ConnectionSalt:=TRNLEndianness.HostToLittleEndian64(Peer.fConnectionSalt);
@@ -54058,6 +54963,7 @@ begin
   end;
 
   ConnectionCandidate^.fData^.fSolvedChallenge:=ConnectionCandidate^.fData^.fChallenge;
+  RNLBindTransportExtensions(ConnectionCandidate^.fData^.fSolvedChallenge,ConnectionCandidate^.fData^.fExtensions);
 
   // Solved with the same repetition count the challenge request actually carried, which with
   // transcript binding is the snapshot and without it the live value. They can differ: the live
@@ -54131,7 +55037,8 @@ begin
   end;
 
   OutgoingPacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
-  OutgoingPacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(ConnectionCandidate^.fData^.fTranscriptBinding);
+  OutgoingPacket.Header.ProtocolVersion:=WireProtocolVersion(ConnectionCandidate^.fData^.fTranscriptBinding,
+                                                             ConnectionCandidate^.fData^.fExtensions);
   OutgoingPacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
 
   OutgoingPacket.Header.PacketType:=TRNLUInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_AUTHENTICATION_REQUEST));
@@ -54370,7 +55277,8 @@ begin
 
  Peer.fPendingConnectionHandshakeSendData:=TRNLPeerPendingConnectionHandshakeSendData.Create(Peer);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(Peer.fTranscriptBinding);
+ Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.
+  ProtocolVersion:=WireProtocolVersion(Peer.fTranscriptBinding,Peer.fExtensions);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.PacketType:=TRNLInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_AUTHENTICATION_RESPONSE));
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionAuthenticationResponse.ConnectionSalt:=TRNLEndianness.HostToLittleEndian64(Peer.fConnectionSalt);
@@ -54412,7 +55320,8 @@ begin
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionAuthenticationResponse.Payload.CountChannels:=TRNLEndianness.HostToLittleEndian16(Peer.fCountChannels);
 
  for Index:=Low(TRNLPeerChannelTypes) to High(TRNLPeerChannelTypes) do begin
-  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionAuthenticationResponse.Payload.ChannelTypes[Index]:=TRNLInt32(TRNLPeerChannelType(fChannelTypes[Index]));
+  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionAuthenticationResponse.Payload.
+   ChannelTypes[Index]:=ord(EffectiveChannelType(Index,Peer.fExtensions));
  end;
 
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.ConnectionAuthenticationResponse.Payload.Data:=TRNLEndianness.HostToLittleEndian64(Peer.fConnectionData);
@@ -54499,6 +55408,7 @@ begin
  // Carried over from the candidate, because from here on the peer is what the rest of the
  // handshake and the connection itself run on
  Peer.fTranscriptBinding:=aConnectionCandidate^.fData^.fTranscriptBinding;
+ Peer.fExtensions:=aConnectionCandidate^.fData^.fExtensions;
  Peer.fRemoteLongTermPublicKey:=aConnectionCandidate^.fData^.fRemoteLongTermPublicKey;
 
  Peer.fRemoteIncomingBandwidthLimit:=aConnectionCandidate^.fData^.fIncomingBandwidthLimit;
@@ -54511,7 +55421,8 @@ begin
 
  Peer.fPendingConnectionHandshakeSendData:=TRNLPeerPendingConnectionHandshakeSendData.Create(Peer);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(Peer.fTranscriptBinding);
+ Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.
+  ProtocolVersion:=WireProtocolVersion(Peer.fTranscriptBinding,Peer.fExtensions);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  Peer.fPendingConnectionHandshakeSendData.fHandshakePacket.Header.PacketType:=TRNLInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_APPROVAL_RESPONSE));
 
@@ -54561,7 +55472,8 @@ begin
   ConnectionSalt:=aConnectionCandidate^.fLocalSalt xor aConnectionCandidate^.fRemoteSalt;
 
   OutgoingPacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
-  OutgoingPacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(aConnectionCandidate^.fData^.fTranscriptBinding);
+  OutgoingPacket.Header.ProtocolVersion:=WireProtocolVersion(aConnectionCandidate^.fData^.fTranscriptBinding,
+                                                             aConnectionCandidate^.fData^.fExtensions);
   OutgoingPacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
 
   OutgoingPacket.Header.PacketType:=TRNLUInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_DENIAL_RESPONSE));
@@ -54614,7 +55526,7 @@ var Index:TRNLInt32;
     TwoKeys:TRNLTwoKeys;
     TranscriptHash:TRNLProtocolTranscriptHash;
     Authorized:boolean;
-    RemoteChannelTypes:TRNLPeerChannelTypes;
+    ChannelTypesMatch:boolean;
     DenialReason:TRNLConnectionDenialReason;
     HostEvent:TRNLHostEvent;
 begin
@@ -54711,8 +55623,15 @@ begin
 
   RemoteCountChannels:=TRNLEndianness.LittleEndianToHost16(aIncomingPacket^.Payload.CountChannels);
 
-  for Index:=Low(TRNLPeerChannelTypes) to High(TRNLPeerChannelTypes) do begin
-   RemoteChannelTypes[Index]:=TRNLPeerChannelType(TRNLInt32(aIncomingPacket^.Payload.ChannelTypes[Index]));
+  ChannelTypesMatch:=RemoteCountChannels<=RNL_MAXIMUM_PEER_CHANNELS;
+  if ChannelTypesMatch then begin
+   for Index:=0 to TRNLSizeInt(RemoteCountChannels)-1 do begin
+    if aIncomingPacket^.Payload.ChannelTypes[Index]<>
+       TRNLUInt8(EffectiveChannelType(Index,ConnectionCandidate^.fData^.fExtensions)) then begin
+     ChannelTypesMatch:=false;
+     break;
+    end;
+   end;
   end;
 
   // fCountPeers is the count before this peer would be added, and TRNLPeer.Create increments
@@ -54724,7 +55643,7 @@ begin
   if Authorized and
      (fCountPeers<fMaximumCountPeers) and
      ((RemoteCountChannels>0) and (RemoteCountChannels<=fMaximumCountChannels)) and
-     TRNLMemory.SecureIsEqual(RemoteChannelTypes,fChannelTypes,SizeOf(TRNLPeerChannelType)*RemoteCountChannels) then begin
+     ChannelTypesMatch then begin
 
    ConnectionCandidate^.fData^.fRemoteCountChannels:=RemoteCountChannels;
 
@@ -54764,7 +55683,7 @@ begin
     DenialReason:=RNL_CONNECTION_DENIAL_REASON_TOO_LESS_CHANNELS;
    end else if RemoteCountChannels>fMaximumCountChannels then begin
     DenialReason:=RNL_CONNECTION_DENIAL_REASON_TOO_MANY_CHANNELS;
-   end else if TRNLMemory.SecureIsNotEqual(RemoteChannelTypes,fChannelTypes,SizeOf(TRNLPeerChannelType)*RemoteCountChannels) then begin
+   end else if not ChannelTypesMatch then begin
     DenialReason:=RNL_CONNECTION_DENIAL_REASON_WRONG_CHANNEL_TYPES;
    end else begin
     DenialReason:=RNL_CONNECTION_DENIAL_REASON_UNKNOWN;
@@ -54840,7 +55759,7 @@ begin
  end;
 
  OutgoingPacket.Header.Signature:=RNLProtocolHandshakePacketHeaderSignature;
- OutgoingPacket.Header.ProtocolVersion:=ProtocolVersionForTranscriptBinding(Peer.fTranscriptBinding);
+ OutgoingPacket.Header.ProtocolVersion:=WireProtocolVersion(Peer.fTranscriptBinding,Peer.fExtensions);
  OutgoingPacket.Header.ProtocolID:=TRNLEndianness.HostToLittleEndian64(fProtocolID);
  OutgoingPacket.Header.PacketType:=TRNLUInt32(TRNLProtocolHandshakePacketType(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_APPROVAL_ACKNOWLEDGE));
  OutgoingPacket.Header.Checksum:=0;
@@ -55032,6 +55951,18 @@ begin
  // dispatch functions below, which need to know which of the two they are dealing with.
  fReceivedProtocolVersion:=TRNLEndianness.LittleEndianToHost64(ProtocolHandshakePacket^.Header.ProtocolVersion);
  if not AcceptableProtocolVersion(fReceivedProtocolVersion,fReceivedTranscriptBinding) then begin
+  exit;
+ end;
+
+ // Untagged patch numbers remain ordinary revisions. Only mutually offered extensions can be used.
+ fReceivedExtensions:=0;
+ if (fReceivedProtocolVersion and $fffc)=RNL_PROTOCOL_EXTENSION_TAG then begin
+  fReceivedExtensions:=TRNLUInt8(fReceivedProtocolVersion and RNL_PROTOCOL_EXTENSION_MASK) and OfferedExtensions;
+ end;
+ if ((fDatagramAckMode=TRNLProtocolExtensionMode.Required) and
+     ((fReceivedExtensions and RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK)=0)) or
+    ((fReliableSequencedMode=TRNLProtocolExtensionMode.Required) and
+     ((fReceivedExtensions and RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED)=0)) then begin
   exit;
  end;
 

@@ -70,9 +70,8 @@ uses SysUtils,
      Math,
      RNL;
 
-// Two per connection direction is enough for everything which is planned, and a fixed count keeps
-// the readouts addressable by a plain index
-const RNL_TEST_BOTTLENECK_MAXIMUM_LINKS=4;
+// Eight client paths with independently configured delays.
+const RNL_TEST_BOTTLENECK_MAXIMUM_LINKS=8;
 
       RNL_TEST_BOTTLENECK_MICROSECONDS_PER_SECOND=TRNLInt64(1000000);
 
@@ -103,6 +102,7 @@ type TRNLTestNetworkBottleneck=class(TRNLNetwork)
              CrossTrafficBytesPerSecond:TRNLUInt32;
              QueueDepthBytes:TRNLUInt32;
              QueueDepthMilliseconds:TRNLUInt32;
+             PropagationMicroseconds:TRNLInt64;
              // When the link becomes free again, on the same scale as the instance time multiplied
              // by a thousand
              NextDepartureMicroseconds:TRNLInt64;
@@ -154,7 +154,8 @@ type TRNLTestNetworkBottleneck=class(TRNLNetwork)
        function AddLink(const aAddress:TRNLAddress;
                         const aDrainRateBytesPerSecond:TRNLUInt32;
                         const aQueueDepthBytes:TRNLUInt32=0;
-                        const aQueueDepthMilliseconds:TRNLUInt32=0):TRNLSizeInt;
+                        const aQueueDepthMilliseconds:TRNLUInt32=0;
+                        const aPropagationMilliseconds:TRNLUInt32=0):TRNLSizeInt;
 
        // A competing flow which occupies this much of the drain rate and leaves the rest to us
        procedure SetCrossTraffic(const aLinkIndex:TRNLSizeInt;const aBytesPerSecond:TRNLUInt32);
@@ -222,8 +223,9 @@ end;
 
 function TRNLTestNetworkBottleneck.AddLink(const aAddress:TRNLAddress;
                                            const aDrainRateBytesPerSecond:TRNLUInt32;
-                                           const aQueueDepthBytes:TRNLUInt32=0;
-                                           const aQueueDepthMilliseconds:TRNLUInt32=0):TRNLSizeInt;
+                                           const aQueueDepthBytes:TRNLUInt32;
+                                           const aQueueDepthMilliseconds:TRNLUInt32;
+                                           const aPropagationMilliseconds:TRNLUInt32):TRNLSizeInt;
 var Index:TRNLSizeInt;
 begin
  result:=-1;
@@ -237,6 +239,8 @@ begin
     fLinks[Index].DrainRateBytesPerSecond:=aDrainRateBytesPerSecond;
     fLinks[Index].QueueDepthBytes:=aQueueDepthBytes;
     fLinks[Index].QueueDepthMilliseconds:=aQueueDepthMilliseconds;
+    fLinks[Index].PropagationMicroseconds:=TRNLInt64(aPropagationMilliseconds)*
+                                          RNL_TEST_BOTTLENECK_MICROSECONDS_PER_MILLISECOND;
     result:=Index;
     break;
    end;
@@ -652,7 +656,8 @@ begin
      SetLength(fQueue,(fCountQueue+1)+((fCountQueue+1) shr 1));
     end;
     fQueue[fCountQueue].LinkIndex:=LinkIndex;
-    fQueue[fCountQueue].DepartureMicroseconds:=Departure;
+    // Propagation delays arrival without consuming another transmission slot.
+    fQueue[fCountQueue].DepartureMicroseconds:=Departure+fLinks[LinkIndex].PropagationMicroseconds;
     fQueue[fCountQueue].Socket:=aSocket;
     fQueue[fCountQueue].Address:=aAddress^;
     SetLength(fQueue[fCountQueue].Data,aDataLength);

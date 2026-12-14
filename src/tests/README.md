@@ -13,7 +13,17 @@ cd src/tests
 
 Exit codes: `0` all passed, `1` a test failed, `2` the watchdog had to kill a hanging test.
 
-For Delphi, open `RNLTests.dpr` and build it as a console application.
+For Delphi, open `RNLTests.dpr` as a console application. From a Delphi 12 command prompt in
+`src\tests` the two configurations can also be built separately.
+
+```bat
+mkdir units32
+mkdir units64
+dcc32 -B -NSSystem;Winapi;System.Win -U.. -N0units32 -Eunits32 RNLTests.dpr
+dcc64 -B -NSSystem;Winapi;System.Win -U.. -N0units64 -Eunits64 RNLTests.dpr
+units32\RNLTests.exe
+units64\RNLTests.exe
+```
 
 ### Also run the Windows build
 
@@ -51,7 +61,64 @@ timing dependent number of times, which is a defect in the test, not a platform 
 | `RNLTestTLSServer.pas` | A TLS 1.3 server over a byte stream with thirty two behaviors, nine of them honest and twenty three broken on purpose |
 | `RNLTestHTTPServer.pas` | A loopback HTTP/1.1 server with the same routes over plain TCP and RNL TLS 1.3 |
 | `RNLTestRegressions.pas` | The actual test cases |
+| `RNLTestTransport.pas` | Negotiation, mixed traffic, queue limits, scheduling, capacity steps, fairness and bit streams |
+| `RNLCompatibility.dpr` | A real UDP endpoint compiled separately with the previous and current transport |
+| `RNLSoak.dpr` | Day-long 60 Hz delivery and sequence wraparound test with a bounded queue |
+| `capi.c` | Independent C99 binary payload and admission test against the shared library |
 | `checkalignment.c` | Checks that continuation lines line up under what they continue |
+
+## Transport and compatibility
+
+The normal runner checks a 95/5 unreliable/reliable mix and a purely unreliable stream. It
+changes a simulated link from 100 Mbit/s to 500 kbit/s and back, tests eight peers with
+independent propagation delays, and reports nearest-rank P95 and P99 snapshot latency during
+a 400 KiB transfer. The rate step measures recovery at the offered load. It does not measure
+the machine's maximum throughput. Other cases inject a lost fragment, replace an incomplete
+state, verify queue accounting, and check that datagram reports cannot start an ACK loop.
+
+The following commands run from the repository root. The compatibility script needs the
+specified revision in the local Git history and uses loopback ports 18937 and 18938.
+It tests both client/server directions with transcript binding off and required.
+
+```sh
+bash src/tests/compatibility.sh b161e57
+bash src/tests/capi.sh
+```
+
+### Transport validation on 2026-12-15
+
+These are individual runs of the transport suite for RNL `1.00.2026.12.14.23.31.0000`.
+The 11 tests are part of the full runner. The latency columns show the virtual transfer
+scenario above, including the time taken by the local service loop.
+
+| Target | Compiler | Transport checks | Snapshot P95 | Snapshot P99 |
+| --- | --- | ---: | ---: | ---: |
+| Linux x86-64 | FPC 3.3.1 | 160 passed | 8 ms | 8 ms |
+| Windows 11 Win32 | Delphi 12 | 160 passed | 9 ms | 10 ms |
+| Windows 11 Win64 | Delphi 12 | 160 passed | 9 ms | 10 ms |
+| Linux i386 | FPC 3.3.1 | 160 passed | 8 ms | 9 ms |
+| Linux ARM64 via QEMU | FPC 3.3.1 | 160 passed | 8 ms | 9 ms |
+| macOS ARM64 | FPC 3.3.1 | Cross-build only | — | — |
+
+The UDP compatibility probe passed all four cases for each of `a34ec29`, `10ecd2b` and
+`b161e57`. The C loopback passed with the Linux x86-64 shared library and the Win32 and
+Win64 Delphi libraries.
+
+### Soak test
+
+The separate soak runner accepts a duration in seconds (default 86400). On Linux,
+`--accelerated` advances the RNL instance clock instead of waiting between frames.
+Both modes send 5,184,000 updates per channel for a full day. Each checks ordered reliable,
+reliable sequenced and ordered unreliable delivery through multiple counter wraps. The
+Free Pascal version prints heap usage every simulated hour.
+
+```sh
+cd src/tests
+mkdir -p units
+fpc -B -Mdelphi -O2 -Fu.. -FUunits RNLSoak.dpr
+./RNLSoak 86400 --accelerated
+./RNLSoak 86400
+```
 
 ## TLS server tests
 

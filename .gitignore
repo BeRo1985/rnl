@@ -70,9 +70,14 @@ __recovery/
 /examples/httpsserver/httpsserver
 
 # RNL test runner build artifacts
+/src/capi/build/
+/src/tests/RNLSoak
+/src/tests/RNLCompatibility
 /src/tests/RNLTests
 /src/tests/RNLTests.exe
 /src/tests/units/
+/src/tests/units32/
+/src/tests/units64/
 /src/tests/units-win64/
 /src/tests/checkalignment
 

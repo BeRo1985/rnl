@@ -15,9 +15,9 @@ program RNLTests;
 {$ifdef fpc}
  {$mode delphi}
 {$endif}
-{$ifdef Windows}
+{$if defined(Windows) or defined(MSWINDOWS)}
  {$apptype console}
-{$endif}
+{$ifend}
 {$h+}
 
 uses {$ifdef unix}
@@ -26,6 +26,8 @@ uses {$ifdef unix}
      SysUtils,
      Classes,
      RNL in '../RNL.pas',
+     RNLSerialization in '../RNLSerialization.pas',
+     RNLTestTransport in 'RNLTestTransport.pas',
      RNLTestFramework in 'RNLTestFramework.pas',
      RNLTestNetworkFaultInjector in 'RNLTestNetworkFaultInjector.pas',
      RNLTestHostPair in 'RNLTestHostPair.pas',

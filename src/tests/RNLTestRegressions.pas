@@ -18,10 +18,16 @@ unit RNLTestRegressions;
  {$mode delphi}
 {$endif}
 {$h+}
+{$ifdef MSWINDOWS}
+ {$define Windows}
+{$endif}
 
 interface
 
 uses SysUtils,
+{$ifndef fpc}
+     System.IOUtils,
+{$endif}
      Classes,
      SyncObjs,
      TypInfo,
@@ -33,6 +39,7 @@ uses SysUtils,
      RNLTestNATNetwork,
      RNLTestTURNServer,
      RNLTestNetworkBottleneck,
+     RNLTestTransport,
      RNLTestCertificates,
      RNLTestAESGCMVectors,
      RNLTestRSAVectors,
@@ -4885,7 +4892,8 @@ begin
         'a megabyte has to arrive whole, with the SHA-256 of what arrived');
 
   // A download broken off after 300000 bytes, continued with Range
-  FileName:=TRNLRawByteString(IncludeTrailingPathDelimiter(GetTempDir(false))+'rnl-http-test-'+IntToStr(Server.Port)+'.bin');
+  FileName:=TRNLRawByteString(IncludeTrailingPathDelimiter({$ifdef fpc}GetTempDir(false){$else}TPath.GetTempPath{$endif})+
+                              'rnl-http-test-'+IntToStr(Server.Port)+'.bin');
   FileStream:=TFileStream.Create(String(FileName),fmCreate);
   try
    FileStream.WriteBuffer(TRNLTestHTTPServer.BigBody[1],300000);
@@ -13672,6 +13680,7 @@ begin
 
  // And finally deciding the rate rather than being told it
  TestCongestionControlFindsTheCapacityOfFourBottlenecks;
+ RunTransportTests;
 
  // Several peers on one host, sharing its uplink instead of racing for it
  TestHostBandwidthIsDividedAmongItsPeers;

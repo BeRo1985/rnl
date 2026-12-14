@@ -41,6 +41,12 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
            - Reliable unordered
            - Unreliable ordered
            - Unreliable unordered
+           - Reliable sequenced, negotiated with an ordered fallback
+       - Per-channel priorities, byte-weighted scheduling and optional queue limits with send feedback
+       - Replacement of pending state updates and per-channel expiration of unreliable messages
+   - Optional datagram acknowledgments for mixed and unreliable traffic
+   - [Bit packing and delta serialization](#application-payloads) in a separate Pascal unit
+   - [Versioned C API](src/capi/README.md) for hosts, events and channels
    - Reliability
    - Fragmentation and reassembly
    - Aggregation
@@ -247,18 +253,10 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          type parameter, so that it compiles on FreePascal and Delphi alike
    - Cryptography self test callable at run time, so that a build can prove its own primitives against
      the published test vectors instead of assuming them
-   - Adaptive congestion control, off by default. Regulates on queueing delay as the primary signal
-     with loss as an independent second one, takes the capacity of the path from a windowed maximum
-     of the rate the counter side actually acknowledges, and enforces the result by spreading it out
-     in time rather than by throwing datagrams away. Measured against a simulated bottleneck in four
-     shapes - deep and shallow buffer, each with and without a competing flow - it keeps the standing
-     queue between 8 and 65 ms where the buffer allows up to 1500 ms, without losing a connection.
-     A queue which has already built up is drained by sending as much below the capacity as the
-     length of that queue calls for, so that a shallow one is not charged the price of a deep one.
-     The measurements behind it are readable on their own as well: baseline round trip time, queueing
-     delay above it, delivery rate, and loss per flight
-   - Delayed rather than dropped enforcement of an outgoing bandwidth limit, and an optional age
-     bound after which unreliable data is discarded on the way out instead of delivered stale
+   - Adaptive congestion control, off by default. It uses queueing delay, observed loss and
+     confirmed delivery rate to pace outgoing traffic. The optional datagram feedback covers
+     unreliable data as well as reliable data. [Transport tests](src/tests/README.md) exercise
+     mixed traffic, competing flows, changes in capacity and latency under load
    - LAN service discovery, as a server which answers browse requests and a client which sends them.
      Each answer carries up to 255 bytes of metadata which the application chooses, and that metadata
      is writable while the server is running: a lobby which fills up publishes its new seat count to
@@ -276,6 +274,106 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
      speaks TCP, so what is missing is putting the one under the other the way DTLS is put under
      it. With 1.3 only, a relay which offers nothing newer than TLS 1.2 stays out of reach
    - TODO
+
+# Transport options
+
+The default settings preserve the existing handshake and channel formats. Configure the two
+extensions independently on each host before connecting. Both use `TRNLProtocolExtensionMode`.
+
+| Mode | Behavior |
+| --- | --- |
+| `Off` (default) | Omit the feature from the offer and decline it on incoming connections. |
+| `Allowed` | Use the feature when both hosts offer it. Fall back otherwise. |
+| `Required` | Only establish connections that support the feature. An older endpoint may time out. |
+
+```pascal
+Host.DatagramAckMode:=TRNLProtocolExtensionMode.Allowed;
+Host.ReliableSequencedMode:=TRNLProtocolExtensionMode.Allowed;
+Host.ChannelTypes[0]:=RNL_PEER_RELIABLE_SEQUENCED_CHANNEL;
+Host.ChannelTypes[1]:=RNL_PEER_UNRELIABLE_ORDERED_CHANNEL;
+Host.ChannelTypes[2]:=RNL_PEER_RELIABLE_ORDERED_CHANNEL;
+Host.CongestionControl:=true;
+```
+
+The request advertises capabilities in a tagged protocol patch word. The responder selects the
+common subset. Earlier builds ignore the patch word and reply with zero. The selected bits enter
+the challenge calculation and, when enabled, the signed transcript. `TranscriptBindingMode`
+remains independent. After connection, check `Peer.DatagramAcks` and `Peer.ReliableSequenced`.
+
+**Datagram acknowledgments** use the existing encrypted sequence number and a 64-bit reception
+bitmap. A report occupies 17 bytes inside a normal packet. Reports may overlap. Pure reports
+elicit no reply. A bounded history of 4,096 sends per peer records sizes and times. The sender
+counts each confirmed datagram once, using its RNL size after compression, excluding IP and UDP.
+`AcknowledgedDatagrams` and `LostDatagrams` count confirmations and timeouts. Feedback can itself
+be lost or delayed. History entries overwritten before feedback arrives leave the sample.
+Only reliable channel acknowledgments retire reliable fragments. Unreliable data is never retried.
+
+Without this extension, `DeliveryRate` and `MaximumDeliveryRate` measure confirmed reliable
+blocks. During mixed traffic, the controller avoids using that partial rate as a ceiling on the
+whole connection. The recent send volume limits probing when the application has little to send.
+
+**Reliable sequenced** is useful for a lobby state or selection that supersedes earlier values.
+Each new state replaces the previous one, including unsent fragments and retries. The latest
+state is retransmitted until acknowledged, subject to normal connection and retry limits.
+An eight-byte generation on data and acknowledgments separates successive fragment windows.
+Use the same channel type at both ends. With the extension inactive, this slot uses
+`RNL_PEER_RELIABLE_ORDERED_CHANNEL`, which is also the type to configure on an older endpoint.
+Ordered fallback delivers each accepted message in order. Other channel layouts must still match.
+
+## Scheduling and queue limits
+
+These settings are local. The original FIFO is used by default. Setting a priority or weight
+enables scheduling for the peer, including data already waiting for the rate limiter.
+Lower priorities run first (zero is highest). Within one priority, deficit round robin
+shares bytes according to positive weights, initially one. A continuously busy higher
+priority can starve lower priorities. Protocol control blocks retain precedence.
+
+```pascal
+Peer.Channels[0].Priority:=1;
+Peer.Channels[0].Weight:=4;
+Peer.Channels[1].Priority:=0;
+Peer.Channels[1].MaximumOutgoingUnreliableMessageAge:=50;
+Peer.Channels[1].ReplacePendingMessages:=true;
+Peer.Channels[2].Priority:=1;
+Peer.Channels[2].Weight:=1;
+Peer.Channels[2].MaximumOutgoingMessages:=32;
+Peer.Channels[2].MaximumOutgoingBytes:=1024*1024;
+if not Peer.Channels[2].TrySendMessageData(Data,Size) then begin
+ // The application retains the data and can retry later.
+end;
+```
+
+Queue limits default to zero (unlimited). `PendingMessages` and `PendingBytes` charge one
+application payload until its last block leaves the queue or reliable window. Retries reuse the
+reservation. These limits exclude protocol overhead. `TrySendMessage` and `TrySendMessageData`
+return false on invalid size or insufficient space. A rejected replacement preserves the previous
+state. The existing send procedures honor configured limits and record rejection in
+`RejectedMessages` and the host's `TotalDroppedOutgoingMessages`.
+
+`ReplacePendingMessages` coalesces messages before packetization on ordinary reliable channels.
+Already assigned reliable sequence numbers remain committed. Unreliable channels can also retire
+blocks waiting for pacing. `ReplacedMessages` counts retired payloads. An unreliable message's
+age starts when it is enqueued, including time before the next service call. The channel inherits
+the host limit by default. Set zero for no expiration or `High(TRNLUInt32)` to inherit again.
+
+## Application payloads
+
+[RNLSerialization.pas](src/RNLSerialization.pas) adds bounded, least-significant-bit-first
+fields without changing RNL packets. The caller owns the buffers and supplies matching field
+widths and baseline state. A delta stores one change bit followed by the new value only when
+changed. `WriteDeltaBytes` and `ReadDeltaBytes` apply the same rule to every byte of a buffer.
+Keep the encoded buffer separate from the state. Check every return value for invalid widths,
+values that do not fit or truncated input.
+
+```pascal
+Writer.Initialize(@Buffer[0],SizeOf(Buffer));
+if Writer.WriteBits(5,3) and Writer.WriteDelta(12,13,8) then begin
+ Reader.Initialize(@Buffer[0],Writer.ByteCount,Writer.BitCount);
+ if Reader.ReadBits(Kind,3) and Reader.ReadDelta(12,Value,8) then begin
+  // Kind and Value are TRNLUInt64 variables holding 5 and 13.
+ end;
+end;
+```
 
 # Serving DTLS
 
