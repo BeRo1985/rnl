@@ -49,9 +49,22 @@ timing dependent number of times, which is a defect in the test, not a platform 
 | `RNLTestRealChains.pas` | The chain huggingface.co presents and two roots from a system store, captured by `../tools/capturechain.c` |
 | `RNLTestDTLSServer.pas` | Two DTLS servers, 1.2 with twenty-one behaviors and 1.3 with twenty, most of them wrong on purpose, plus a terminator which puts one of them in front of the TURN server |
 | `RNLTestTLSServer.pas` | A TLS 1.3 server over a byte stream with thirty two behaviors, nine of them honest and twenty three broken on purpose |
-| `RNLTestHTTPServer.pas` | An HTTP/1.1 server on the loopback interface, plain and through the TLS stub, for every path a download takes |
+| `RNLTestHTTPServer.pas` | A loopback HTTP/1.1 server with the same routes over plain TCP and RNL TLS 1.3 |
 | `RNLTestRegressions.pas` | The actual test cases |
 | `checkalignment.c` | Checks that continuation lines line up under what they continue |
+
+## TLS server tests
+
+The normal runner connects the TLS client and server in memory and verifies the test certificate
+chain. It splits the ClientHello across records, delivers single bytes, coalesces Finished with
+application data, changes keys in both directions and checks malformed offers, tampering and
+shutdown. The cryptography self-tests also compare both server signature schemes with RFC 6979.
+
+Run `bash src/tests/https.sh` from the repository root for an independent interoperability check.
+It needs Bash, FreePascal, OpenSSL 3 or newer, curl and GNU timeout. It builds the HTTPS example in a
+temporary directory, generates P-256 and P-384 credentials and verifies requests over IPv4 loopback.
+It covers all three cipher suites, both key exchange groups, a retry, clients without SNI or ALPN,
+and refusal of TLS 1.2, incompatible signatures and an HTTP/2-only offer.
 
 ## Why there is a fault injector
 

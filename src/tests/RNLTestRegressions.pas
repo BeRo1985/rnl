@@ -6725,6 +6725,261 @@ begin
 
 end;
 
+// Both real stream endpoints exchange the generated test chain, traffic updates and application data.
+procedure TestTLS13Server;
+const // A payload large enough to cross several record boundaries.
+      PayloadSize=(TRNLTLS13Record.MaximumPlainTextSize*3)+23;
+var Generator:TRNLRandomGenerator;
+    Credentials:TRNLTLS13ServerCredentials;
+    Client:TRNLTLS13Client;
+    Server:TRNLTLS13Server;
+    Verification:TRNLDTLSVerification;
+    Data,Received:TRNLRawByteString;
+    Watchdog:TRNLTestWatchdog;
+
+ // The endpoints exchange a single flight in pieces of the requested size.
+ procedure Transfer(const aSource,aDestination:TRNLTLS13Connection;const aLimit:TRNLSizeInt);
+ var Buffer:TRNLUInt8DynamicArray;
+     Size:TRNLSizeInt;
+ begin
+  SetLength(Buffer,aLimit);
+  while aSource.OutgoingSize>0 do begin
+   Size:=aSource.PopOutgoing(Buffer[0],aLimit);
+   aDestination.ProcessIncoming(Buffer[0],Size);
+  end;
+ end;
+
+ // A fresh pair shares the listener's credentials across independent handshakes.
+ procedure StartPair(const aProtocols:TRNLRawByteString);
+ begin
+  FreeAndNil(Client);
+  FreeAndNil(Server);
+  Client:=TRNLTLS13Client.Create(Generator,RNL_TEST_CERTIFICATE_HOST_NAME,Verification,aProtocols);
+  Server:=TRNLTLS13Server.Create(Generator,Credentials,'http/1.1');
+  Server.Start;
+  Client.Start;
+ end;
+
+ // A split inside the handshake header tests record reassembly independently of short TCP reads.
+ procedure FragmentHello;
+ const // The first two bytes of the handshake header arrive in the first record.
+       PrefixSize=TRNLTLS13Record.HeaderSize+2;
+ var Flight:TRNLUInt8DynamicArray;
+     Size,Index:TRNLSizeInt;
+ begin
+  Size:=Client.OutgoingSize;
+  SetLength(Flight,Size+TRNLTLS13Record.HeaderSize);
+  Client.PopOutgoing(Flight[0],Size);
+  Move(Flight[PrefixSize],Flight[PrefixSize+TRNLTLS13Record.HeaderSize],Size-PrefixSize);
+  Move(Flight[0],Flight[PrefixSize],TRNLTLS13Record.HeaderSize);
+  TRNLMemoryAccess.StoreBigEndianUInt16(Flight[3],2);
+  TRNLMemoryAccess.StoreBigEndianUInt16(Flight[PrefixSize+3],TRNLUInt16(Size-PrefixSize));
+  for Index:=0 to high(Flight) do begin
+   Server.ProcessIncoming(Flight[Index],1);
+  end;
+ end;
+
+ // The transport can deliver one byte per read and coalesce Finished with the first request.
+ procedure RoundTrip;
+ var Index:TRNLSizeInt;
+ begin
+  StartPair('h2,http/1.1');
+  FragmentHello;
+  Check(Server.State=TRNLTLS13Phase.Handshake,'The server waits for client Finished');
+  Data:='x';
+  Check(not Server.Send(Data[1],1),'The server rejects writes before client Finished');
+  Transfer(Server,Client,1);
+  Check(Client.State=RNL_TLS13_CLIENT_STATE_ESTABLISHED,'The client authenticated the test chain and signature');
+  CheckEqualsRawByteString(Client.Protocol,'http/1.1','The client saw the negotiated HTTP protocol');
+  CheckEqualsRawByteString(Server.ServerName,RNL_TEST_CERTIFICATE_HOST_NAME,'The server received the SNI name');
+
+  // The unconsumed handshake bytes and the first protected request share one read.
+  SetLength(Data,PayloadSize);
+  for Index:=1 to length(Data) do begin
+   Data[Index]:=TRNLRawByteChar(Index and 255);
+  end;
+  Check(Client.Send(Data[1],length(Data)),'The first request is queued behind Finished');
+  Transfer(Client,Server,65536);
+  Check(Server.State=TRNLTLS13Phase.Established,'The server authenticated the client Finished');
+  CheckEqualsInt64(Server.ApplicationDataSize,PayloadSize,'The entire request crossed the key change');
+  SetLength(Received,PayloadSize);
+  CheckEqualsInt64(Server.PopApplicationData(Received[1],5),5,'The handler reads a short prefix');
+  CheckEqualsInt64(Server.PopApplicationData(Received[6],PayloadSize-5),PayloadSize-5,'The suffix stays available');
+  CheckEqualsRawByteString(Received,Data,'The server received the original binary data');
+
+  // Both ends can request an update and immediately send data under the new keys.
+  Check(Server.UpdateKeys and Server.Send(Data[1],length(Data)),'An update precedes the server response');
+  Transfer(Server,Client,1000);
+  CheckEqualsRawByteString(TLS13PopAll(Client),Data,'The response uses the updated server keys');
+  Transfer(Client,Server,3);
+  Check(Client.UpdateKeys and Client.Send(Data[1],1),'The client also requests an update');
+  Transfer(Client,Server,3);
+  Transfer(Server,Client,3);
+  CheckEqualsInt64(Server.ApplicationDataSize,1,'The server reads under the new client keys');
+  CheckEqualsInt64(Server.KeyUpdatesReceived,2,'The server received one response and one request');
+  CheckEqualsInt64(Client.KeyUpdatesReceived,2,'The client received one request and one response');
+
+  // A peer close ends only the read direction.
+  Client.Close;
+  Transfer(Client,Server,1);
+  Check(Server.State=TRNLTLS13Phase.Closed,'The server saw close_notify');
+  Check(Server.Send(Data[1],1),'A final response is possible after the peer closed its write side');
+  Server.Close;
+  Check(not Server.Send(Data[1],1),'A local close prevents further writes');
+  Transfer(Server,Client,1);
+  Check(Client.State=RNL_TLS13_CLIENT_STATE_CLOSED,'The client saw close_notify');
+  CheckEqualsInt64(Client.ApplicationDataSize,1,'The final response precedes close_notify');
+ end;
+
+ // The wrong key must fail at credential creation, before a handshake can be attempted.
+ procedure RejectKey;
+ var Leaf:TRNLX509ChainEntry;
+     Wrong:TRNLTLS13Scalar;
+     Invalid:TRNLTLS13ServerCredentials;
+ begin
+  Leaf.Data:=@TRNLTestCertificates.Leaf[0];
+  Leaf.Size:=SizeOf(TRNLTestCertificates.Leaf);
+  FillChar(Wrong,SizeOf(Wrong),#1);
+  try
+   Invalid:=TRNLTLS13ServerCredentials.Create([Leaf],Wrong,SizeOf(Wrong));
+   Invalid.Free;
+   Check(false,'An unrelated private key was accepted');
+  except
+   on ERNL do begin
+    Check(true,'An unrelated private key was refused');
+   end;
+  end;
+ end;
+
+ // A complete handshake header must fit the configured limit before the body is buffered.
+ procedure RejectFraming;
+ const // A compatibility record is only valid after the first ClientHello.
+       EarlyCCS=TRNLRawByteString(#20#3#3#0#1#1);
+       // A declared ClientHello body of 131073 bytes.
+       TooLarge=TRNLRawByteString(#22#3#3#0#4#1#2#0#1);
+ begin
+  StartPair('');
+  Server.ProcessIncoming(EarlyCCS[1],length(EarlyCCS));
+  CheckEqualsInt64(Server.SentAlertDescription,TRNLTLS13Server.ALERT_UNEXPECTED_MESSAGE,'Premature CCS');
+  StartPair('');
+  Server.ProcessIncoming(TooLarge[1],length(TooLarge));
+  CheckEqualsInt64(Server.SentAlertDescription,TRNLTLS13Server.ALERT_DECODE_ERROR,'Oversized ClientHello');
+ end;
+
+ // The tests locate extensions by their framing so they remain independent of extension order.
+ procedure RejectHello;
+ var Flight:TRNLUInt8DynamicArray;
+     Reader,Extensions:TRNLTLSReader;
+     Bytes,Share,Versions:PRNLUInt8Array;
+     Kind:TRNLUInt16;
+     Size,Start:TRNLSizeInt;
+
+  // Every modification starts with a fresh server and must fail before any key is installed.
+  procedure Reject(const aAlert:TRNLUInt8;const aReason:TRNLRawByteString);
+  begin
+   FreeAndNil(Server);
+   Server:=TRNLTLS13Server.Create(Generator,Credentials,'http/1.1');
+   Server.Start;
+   Server.ProcessIncoming(Flight[0],length(Flight));
+   Check(Server.State=TRNLTLS13Phase.Failed,aReason);
+   CheckEqualsInt64(Server.SentAlertDescription,aAlert,aReason);
+  end;
+
+ begin
+  // The client sends a single plaintext record with one handshake message.
+  StartPair('http/1.1');
+  SetLength(Flight,Client.OutgoingSize);
+  Client.PopOutgoing(Flight[0],length(Flight));
+  Start:=TRNLTLS13Record.HeaderSize+4;
+  Reader.Initialize(Flight[Start],length(Flight)-Start);
+  if not Check(Reader.ReadBytes(Bytes,2+TRNLTLS13ClientHello.RandomSize) and Reader.ReadVector8(Bytes,Size) and
+               Reader.ReadVector16(Bytes,Size) and Reader.ReadVector8(Bytes,Size) and
+               Reader.ReadVector16(Bytes,Size) and Reader.AtEnd,'The client hello is well framed') then begin
+   exit;
+  end;
+  Extensions.Initialize(Bytes^[0],Size);
+  Share:=nil;
+  Versions:=nil;
+  while Extensions.ReadUInt16(Kind) and Extensions.ReadVector16(Bytes,Size) do begin
+   if (Kind=TRNLTLS13ClientHello.EXTENSION_KEY_SHARE) and (Size>=6+SizeOf(TRNLKey)) then begin
+    Share:=Bytes;
+   end else if (Kind=TRNLTLS13ClientHello.EXTENSION_SUPPORTED_VERSIONS) and (Size=3) then begin
+    Versions:=Bytes;
+   end;
+  end;
+  if not Check(assigned(Share) and assigned(Versions),'The client offers key shares and TLS 1.3') then begin
+   exit;
+  end;
+
+  // A legacy version, an unknown group and an all-zero peer key each have their own check.
+  Versions^[2]:=3;
+  Reject(TRNLTLS13Server.ALERT_PROTOCOL_VERSION,'TLS 1.2 as the only supported version');
+  Versions^[2]:=4;
+  TRNLMemoryAccess.StoreBigEndianUInt16(Share^[2],$aaaa);
+  Reject(TRNLTLS13Server.ALERT_ILLEGAL_PARAMETER,'Share outside supported_groups');
+  TRNLMemoryAccess.StoreBigEndianUInt16(Share^[2],TRNLDTLS13ClientHello.GROUP_X25519);
+  FillChar(Share^[6],SizeOf(TRNLKey),#0);
+  Reject(TRNLTLS13Server.ALERT_ILLEGAL_PARAMETER,'All-zero X25519 share');
+  TRNLMemoryAccess.StoreBigEndianUInt16(Share^[0],0);
+  Reject(TRNLTLS13Server.ALERT_DECODE_ERROR,'Trailing data inside key_share');
+ end;
+
+ // A damaged Finished is followed by valid application data. Neither can establish the connection.
+ procedure RejectFinished;
+ var Flight:TRNLUInt8DynamicArray;
+     Last:PRNLUInt8;
+ begin
+  StartPair('');
+  Transfer(Client,Server,1024);
+  Transfer(Server,Client,1024);
+  Check(Client.State=RNL_TLS13_CLIENT_STATE_ESTABLISHED,'A peer without ALPN can connect');
+  SetLength(Flight,Client.OutgoingSize);
+  if Check(length(Flight)>0,'Client Finished is queued') then begin
+   Client.PopOutgoing(Flight[0],length(Flight));
+   Last:=@Flight[high(Flight)];
+   Last^:=Last^ xor 1;
+   Server.ProcessIncoming(Flight[0],length(Flight));
+   Client.Send(Flight[0],1);
+   Transfer(Client,Server,1024);
+   Check(Server.State=TRNLTLS13Phase.Failed,'A damaged Finished fails the handshake permanently');
+   CheckEqualsInt64(Server.ApplicationDataSize,0,'No unauthenticated data reached the handler');
+   Transfer(Server,Client,1024);
+   CheckEqualsInt64(Client.AlertDescription,TRNLTLS13Server.ALERT_BAD_RECORD_MAC,'The client read the protected alert');
+  end;
+ end;
+
+begin
+ TestBegin('the TLS 1.3 server authenticates the handshake and exchanges protected streams');
+ Watchdog:=TRNLTestWatchdog.Create('TLS server',30000);
+ Generator:=TRNLRandomGenerator.Create;
+ Credentials:=nil;
+ Client:=nil;
+ Server:=nil;
+ try
+  TLS13ChainVerification(Verification);
+  Credentials:=TestServerCredentials;
+  RejectKey;
+  RoundTrip;
+  RejectFraming;
+  RejectHello;
+  RejectFinished;
+
+  // A client offering only HTTP/2 must never reach an HTTP/1.1 handler.
+  StartPair('h2');
+  Transfer(Client,Server,7);
+  Transfer(Server,Client,7);
+  Check(Server.State=TRNLTLS13Phase.Failed,'No ALPN overlap fails the handshake');
+  CheckEqualsInt64(Client.AlertDescription,TRNLTLS13Server.ALERT_NO_APPLICATION_PROTOCOL,'The client saw ALPN fail');
+ finally
+  Server.Free;
+  Client.Free;
+  Credentials.Free;
+  Generator.Free;
+  Watchdog.Free;
+  TestEnd;
+ end;
+end;
+
 // Every broken server, and for each the reason the client gives and the alert it sends. The alert
 // is held against what arrived at the stub, not only against what the client says it sent - an
 // alert queued under the wrong keys would look the same from the client's side.
@@ -13079,6 +13334,7 @@ begin
  TestDTLS13HandshakeRefusesEveryBrokenServer;
  TestTLS13HandshakeCompletesAgainstEveryHonestServer;
  TestTLS13HandshakeRefusesEveryBrokenServer;
+ TestTLS13Server;
  TestHTTPClientAgainstALoopbackServer;
  TestDTLSPinnedRelayNeedsNoChainOrClock;
  TestDTLSRawPublicKeyStandsInForACertificate;

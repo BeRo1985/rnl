@@ -199,6 +199,12 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          cross-signed root along with its chain is not judged by the extra certificate
        - Tested against a stub server with nine honest and twenty three deliberately broken
          behaviors, against OpenSSL, and against the servers of the public web
+   - [TLS 1.3 server and HTTPS](#serving-https) in Pascal, with the same record layer, cipher suites
+     and key exchange groups as the client
+       - ECDSA server certificates on P-256 or P-384, deterministic signatures (RFC 6979), PEM chains
+         and unencrypted PKCS #8 or SEC 1 keys
+       - SNI, ALPN, a HelloRetryRequest for a missing key share, KeyUpdate in either direction and
+         independent read and write shutdown
    - AES-GCM (NIST SP 800-38D)
        - Constant time in plain Pascal: bitsliced AES with the Boyar-Peralta S-box and a GHASH
          without tables, so that no memory access depends on the key or the data
@@ -267,6 +273,67 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
      key, and answer a cookie exchange - and RNL has no use for it until something wants to be
      talked to over DTLS rather than to talk over it
    - TODO
+
+# Serving HTTPS
+
+The [HTTPS example](examples/httpsserver/httpsserver.dpr) listens on IPv4 loopback and answers
+`GET /` with a small JSON health response. It handles one request per connection. With a certificate
+valid for `localhost` and its matching private key, build and run it from the example directory.
+
+```sh
+cd examples/httpsserver
+fpc -Mdelphi -O2 -Fu../../src -FU. httpsserver.dpr
+./httpsserver fullchain.pem key.pem 8443
+```
+
+In another terminal, `curl --cacert root.pem https://localhost:8443/` verifies the server against
+your CA. For a self-contained run with disposable local certificates, use `bash src/tests/https.sh`
+from the repository root.
+
+## Integrating an HTTP handler
+
+Load the credentials once with `TRNLTLS13ServerCredentials.FromFiles('fullchain.pem','key.pem')`.
+The chain starts with the server certificate followed by its intermediates. Each listener uses a
+single identity. Loading checks the private key against the leaf. The client checks trust, validity
+and hostname. `FromPEM` takes the same data in memory. The constructor also accepts an array of
+`TRNLX509ChainEntry` records in DER form and a big-endian private scalar of 32 or 48 bytes.
+
+Each worker needs its own `TRNLRandomGenerator` and `TRNLHTTPConnection.Create(Network,Instance)`.
+The credentials can be shared and must outlive the connections. After `Network.SocketAccept`,
+the worker can pass the socket to the connection.
+
+```pascal
+try
+ if Connection.AcceptTLS(Peer,Generator,Credentials,10000) then begin
+  ServeRequest(Connection,Instance);
+ end;
+finally
+ Connection.Close;
+end;
+```
+
+`AcceptTLS` takes ownership of the socket even on failure. Its timeout in milliseconds covers the
+whole handshake. It negotiates `http/1.1` when the client offers ALPN and accepts HTTP/1.1 without
+ALPN. `Connection.ServerTLS.ServerName` exposes the requested SNI name. Treat it as client input.
+The host handles HTTP framing, request limits, authentication and routing.
+
+`Read` returns the number of plaintext bytes, zero on timeout and a negative value on termination.
+`ServerTLS.State = TRNLTLS13Phase.Closed` indicates an authenticated peer close. A transport EOF
+alone does not establish that a message is complete. `Write` can be called repeatedly for streaming
+responses. On a failed write, close the connection. After a successful final response,
+`ShutdownTLS(Timeout)` sends `close_notify` before `Close` releases the socket.
+
+## Integrating an event loop
+
+For a host that manages its own transport, create one
+`TRNLTLS13Server.Create(Generator,Credentials,'http/1.1')` per connection and call `Start`.
+Feed received bytes to `ProcessIncoming`, drain `PopOutgoing` after every operation, and retain
+unsent bytes across short writes. Use `PopApplicationData` and `Send` for plaintext once the state
+is `TRNLTLS13Phase.Established`. Enforce timeouts and backpressure in the host. On failure, drain
+the alert and discard the connection. On normal shutdown, call `Close` and drain the final records.
+
+The server implements TLS 1.3 with certificate-based server authentication. Older SSL/TLS versions,
+RSA private keys, client certificates, session resumption and early data are unsupported.
 
 # General guidelines for code contributors 
 

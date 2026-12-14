@@ -7,8 +7,8 @@
  * An HTTP/1.1 server on the loopback interface, just complete enough to      *
  * carry TRNLHTTPClient through what a download from the web involves:        *
  * keep-alive, chunked and close-delimited bodies, redirects across paths and *
- * hosts, 303 and 307, Range, a server which stalls, and the same over TLS    *
- * through RNLTestTLSServer's stub.                                            *
+ * hosts, 303 and 307, Range, a server which stalls, and the same over the   *
+ * TLS 1.3 server with the test certificate chain.                            *
  *                                                                            *
  * One thread, one SocketWait over the listening sockets and every open       *
  * connection, the way the TURN stub does it - so a client which keeps a      *
@@ -31,13 +31,16 @@ uses SysUtils,
      Classes,
      SyncObjs,
      RNL,
-     RNLTestTLSServer;
+     RNLTestCertificates,
+     RNLTestDTLSServer;
 
 const RNL_TEST_HTTP_BIG_SIZE=1000000;
 
-type TRNLTestHTTPServerConnection=record
+// The request buffer belongs to one TCP connection across keep-alive requests.
+type PRNLTestHTTPServerConnection=^TRNLTestHTTPServerConnection;
+     TRNLTestHTTPServerConnection=record
       Socket:TRNLSocket;
-      TLS:TRNLTestTLS13Server;
+      TLS:TRNLTLS13Server;
       Incoming:TRNLRawByteString;
       CloseAfterSending:boolean;
       Stalled:boolean;
@@ -48,6 +51,7 @@ type TRNLTestHTTPServerConnection=record
        fInstance:TRNLInstance;
        fNetwork:TRNLNetwork;
        fRandomGenerator:TRNLRandomGenerator;
+       fCredentials:TRNLTLS13ServerCredentials;
        fLock:TCriticalSection;
        fListenSocket:TRNLSocket;
        fSecureListenSocket:TRNLSocket;
@@ -79,6 +83,9 @@ type TRNLTestHTTPServerConnection=record
        property LastHeaders:TRNLRawByteString read GetLastHeaders;
      end;
 
+// The test leaf and its intermediate in TLS wire order.
+function TestServerCredentials:TRNLTLS13ServerCredentials;
+
 implementation
 
 var BigBodyCache:TRNLRawByteString='';
@@ -95,11 +102,25 @@ begin
  result:=BigBodyCache;
 end;
 
+// The root stays on the client so that verification needs the intermediate sent by the server.
+function TestServerCredentials:TRNLTLS13ServerCredentials;
+var Leaf,Intermediate:TRNLX509ChainEntry;
+begin
+ Leaf.Data:=@TRNLTestCertificates.Leaf[0];
+ Leaf.Size:=SizeOf(TRNLTestCertificates.Leaf);
+ Intermediate.Data:=@TRNLTestCertificates.Intermediate[0];
+ Intermediate.Size:=SizeOf(TRNLTestCertificates.Intermediate);
+ result:=TRNLTLS13ServerCredentials.Create([Leaf,Intermediate],RNL_TEST_LEAF_PRIVATE_KEY,
+                                           SizeOf(RNL_TEST_LEAF_PRIVATE_KEY));
+end;
+
+// Both listeners are ready before the test thread starts.
 constructor TRNLTestHTTPServer.Create;
 begin
  fInstance:=TRNLInstance.Create;
  fNetwork:=TRNLRealNetwork.Create(fInstance);
  fRandomGenerator:=TRNLRandomGenerator.Create;
+ fCredentials:=TestServerCredentials;
  fLock:=TCriticalSection.Create;
  fConnections:=nil;
  BigBody;
@@ -109,6 +130,7 @@ begin
  inherited Create(false);
 end;
 
+// The shared credentials outlive all of the secure connections.
 destructor TRNLTestHTTPServer.Destroy;
 var Index:TRNLSizeInt;
 begin
@@ -124,6 +146,7 @@ begin
   fNetwork.SocketDestroy(fSecureListenSocket);
  end;
  FreeAndNil(fLock);
+ FreeAndNil(fCredentials);
  FreeAndNil(fRandomGenerator);
  FreeAndNil(fNetwork);
  FreeAndNil(fInstance);
@@ -152,10 +175,12 @@ begin
  end;
 end;
 
+// Each accepted socket has its own record layer on the secure listener.
 procedure TRNLTestHTTPServer.Accept(const aListenSocket:TRNLSocket;const aSecure:boolean);
 var Address:TRNLAddress;
     Socket:TRNLSocket;
     Index:TRNLSizeInt;
+    Connection:PRNLTestHTTPServerConnection;
 begin
  FillChar(Address,SizeOf(TRNLAddress),#0);
  Socket:=fNetwork.SocketAccept(aListenSocket,@Address,RNL_IPV4);
@@ -165,14 +190,18 @@ begin
  fNetwork.SocketSetOption(Socket,RNL_SOCKET_OPTION_NONBLOCK,1);
  Index:=length(fConnections);
  SetLength(fConnections,Index+1);
- fConnections[Index].Socket:=Socket;
- fConnections[Index].Incoming:='';
- fConnections[Index].CloseAfterSending:=false;
- fConnections[Index].Stalled:=false;
+
+ // The server waits for a ClientHello before sending anything.
+ Connection:=@fConnections[Index];
+ Connection^.Socket:=Socket;
+ Connection^.Incoming:='';
+ Connection^.CloseAfterSending:=false;
+ Connection^.Stalled:=false;
  if aSecure then begin
-  fConnections[Index].TLS:=TRNLTestTLS13Server.Create(RNL_TEST_TLS13_SERVER_CORRECT,fRandomGenerator);
+  Connection^.TLS:=TRNLTLS13Server.Create(fRandomGenerator,fCredentials,'http/1.1');
+  Connection^.TLS.Start;
  end else begin
-  fConnections[Index].TLS:=nil;
+  Connection^.TLS:=nil;
  end;
  fLock.Acquire;
  try
@@ -196,25 +225,26 @@ begin
  SetLength(fConnections,length(fConnections)-1);
 end;
 
+// A call without response data drains the handshake or a pending alert.
 procedure TRNLTestHTTPServer.Transmit(var aConnection:TRNLTestHTTPServerConnection;const aData:TRNLRawByteString);
-var Buffer:array[0..65535] of TRNLUInt8;
-    Size,Offset,Sent:TRNLSizeInt;
+var Size,Offset,Sent:TRNLSizeInt;
     Plain:TRNLRawByteString;
     Conditions:TRNLSocketWaitConditions;
 begin
  if assigned(aConnection.TLS) then begin
   if length(aData)>0 then begin
-   aConnection.TLS.Send(aData);
+   aConnection.TLS.Send(aData[1],length(aData));
   end;
-  Plain:='';
-  while aConnection.TLS.OutgoingSize>0 do begin
-   Size:=aConnection.TLS.PopOutgoing(Buffer,SizeOf(Buffer));
-   SetLength(Plain,length(Plain)+Size);
-   Move(Buffer,Plain[length(Plain)-Size+1],Size);
+  Size:=aConnection.TLS.OutgoingSize;
+  SetLength(Plain,Size);
+  if Size>0 then begin
+   aConnection.TLS.PopOutgoing(Plain[1],Size);
   end;
  end else begin
   Plain:=aData;
  end;
+
+ // Short writes leave the remaining bytes at the front of the next send.
  Offset:=1;
  while Offset<=length(Plain) do begin
   Sent:=fNetwork.SendStream(aConnection.Socket,Plain[Offset],(length(Plain)-Offset)+1);
@@ -382,10 +412,14 @@ begin
  end;
 end;
 
+// One thread drives both listeners and every active connection.
 procedure TRNLTestHTTPServer.Execute;
-var Sockets:array of TRNLSocket;
+type // One read from a nonblocking socket.
+     TBuffer=array[0..65535] of TRNLUInt8;
+var Sockets:TRNLSocketArray;
     Conditions:TRNLSocketWaitConditions;
-    Buffer:array[0..65535] of TRNLUInt8;
+    Buffer:TBuffer;
+    Connection:PRNLTestHTTPServerConnection;
     Index,Size:TRNLSizeInt;
     Data:TRNLRawByteString;
     Gone:boolean;
@@ -405,29 +439,39 @@ begin
   if not (RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in Conditions) then begin
    continue;
   end;
+
+  // The next pass reads any pending bytes, including those from newly accepted sockets.
   Accept(fListenSocket,false);
   Accept(fSecureListenSocket,true);
   Index:=0;
   while Index<length(fConnections) do begin
    Gone:=false;
-   Size:=fNetwork.ReceiveStream(fConnections[Index].Socket,Buffer,SizeOf(Buffer));
+   Connection:=@fConnections[Index];
+   Size:=fNetwork.ReceiveStream(Connection^.Socket,Buffer,SizeOf(Buffer));
    if Size<0 then begin
     Gone:=true;
    end else if Size>0 then begin
-    if assigned(fConnections[Index].TLS) then begin
-     fConnections[Index].TLS.ProcessIncoming(Buffer,Size);
-     Transmit(fConnections[Index],'');
-     Data:=fConnections[Index].TLS.TakeReceived;
+    if assigned(Connection^.TLS) then begin
+     Connection^.TLS.ProcessIncoming(Buffer,Size);
+     Transmit(Connection^,'');
+     Size:=Connection^.TLS.ApplicationDataSize;
+     SetLength(Data,Size);
+     if Size>0 then begin
+      Connection^.TLS.PopApplicationData(Data[1],Size);
+     end;
+     Gone:=Connection^.TLS.State in [TRNLTLS13Phase.Failed,TRNLTLS13Phase.Closed];
     end else begin
      SetLength(Data,Size);
      Move(Buffer,Data[1],Size);
     end;
-    fConnections[Index].Incoming:=fConnections[Index].Incoming+Data;
-    HandleRequests(fConnections[Index]);
-    if fConnections[Index].CloseAfterSending then begin
-     if assigned(fConnections[Index].TLS) then begin
-      fConnections[Index].TLS.SendCloseNotify;
-      Transmit(fConnections[Index],'');
+
+    // Both listeners feed the same request parser.
+    Connection^.Incoming:=Connection^.Incoming+Data;
+    HandleRequests(Connection^);
+    if Connection^.CloseAfterSending then begin
+     if assigned(Connection^.TLS) then begin
+      Connection^.TLS.Close;
+      Transmit(Connection^,'');
      end;
      Gone:=true;
     end;
