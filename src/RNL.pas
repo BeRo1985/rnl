@@ -1738,8 +1738,8 @@ type PRNLVersion=^TRNLVersion;
      PRNLSHA1Input=^TRNLSHA1Input;
      TRNLSHA1Input=array[0..15] of TRNLUInt32;
 
-     // FIPS 180-4 as well, and broken as a collision resistant hash since 2017. That is irrelevant
-     // here: HMAC-SHA-1 is not known to be broken, and this only ever appears inside one.
+     // HMAC-SHA-1 and the conventional X.509 subject key identifier use this digest.
+     // Certificate signatures use SHA-256 or stronger.
      PRNLSHA1Context=^TRNLSHA1Context;
      TRNLSHA1Context=record
       public
@@ -2725,7 +2725,7 @@ type PRNLVersion=^TRNLVersion;
                                       const aElementSize:TRNLSizeInt;
                                       out aR,aS_):boolean; static;
        class function VerifySignature(const aCertificate,aIssuer:TRNLX509Certificate):boolean; static;
-       // The dNSName entries of the subjectAltName, matched the way RFC 6125 wants them matched.
+       // DNS names match dNSName entries. IP literals require an exact binary iPAddress entry.
        // The common name is deliberately not consulted: it has not been a source of host names
        // since 2011, and honoring it is how a certificate for one thing gets accepted for another.
        class function MatchesHostName(const aCertificate:TRNLX509Certificate;
@@ -4602,6 +4602,7 @@ type PRNLVersion=^TRNLVersion;
      TRNLTLS13ServerCredentials=class
       private
        fCertificate,fCertificate12:TRNLUInt8DynamicArray;
+       fLeaf:TRNLX509ChainEntry;
        fCurve:TRNLECCurve;
        fPrivateKey:TRNLECFieldElement;
        fSignatureScheme:TRNLUInt16;
@@ -4618,6 +4619,18 @@ type PRNLVersion=^TRNLVersion;
        class function FromPEM(const aChain,aKey:TRNLRawByteString):TRNLTLS13ServerCredentials; static;
        // The same PEM data in two files, usually the server full chain and its private key.
        class function FromFiles(const aChainFile,aKeyFile:string):TRNLTLS13ServerCredentials; static;
+       // A fresh P-256 identity and its PEM representation. Zero selects the system UTC clock.
+       class function CreateSelfSigned(const aCommonName:TRNLRawByteString;
+                                       const aNames:array of TRNLRawByteString;
+                                       out aCertificatePEM,aPrivateKeyPEM:TRNLRawByteString;
+                                       const aCertificateAuthority:boolean=false;
+                                       const aValidDays:TRNLInt32=730;
+                                       const aNowSecondsSinceUnixEpoch:TRNLInt64=0):TRNLTLS13ServerCredentials; static;
+       // Renewal checks the leaf's validity window and every requested subject alternative name.
+       function Covers(const aNames:array of TRNLRawByteString;const aMinimumRemainingSeconds:TRNLInt64=0;
+                       const aNowSecondsSinceUnixEpoch:TRNLInt64=0):boolean;
+       // The SHA-256 digest of the DER leaf in uppercase colon-separated hexadecimal.
+       function FingerprintSHA256:TRNLRawByteString;
        property SignatureScheme:TRNLUInt16 read fSignatureScheme;
      end;
 
@@ -6728,6 +6741,9 @@ type PRNLVersion=^TRNLVersion;
      TRNLNetwork=class
       private
        fInstance:TRNLInstance;
+      protected
+       procedure PrepareHostSockets(const aSockets:TRNLHostSockets); virtual;
+       function SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean; virtual;
       public
        constructor Create(const aInstance:TRNLInstance); reintroduce; virtual;
        destructor Destroy; override;
@@ -6882,7 +6898,7 @@ type PRNLVersion=^TRNLVersion;
      // to the caller. The primary network retains its original socket handles and DNS resolver.
      TRNLCompositeNetwork=class(TRNLNetwork)
       private
-       // Only an IPv6 socket can carry the virtual addresses.
+       // The Steam channel shares its port with one of the primary datagram sockets.
        type TBinding=record
              Primary,Steam:TRNLSocket;
              SteamFirst:boolean;
@@ -6894,6 +6910,10 @@ type PRNLVersion=^TRNLVersion;
            fBindings:TBindings;
            fCountBindings:TRNLSizeInt;
        function FindBinding(const aSocket:TRNLSocket):PBinding;
+       function AttachSteam(const aSocket:TRNLSocket;const aFamily:TRNLAddressFamily):boolean;
+      protected
+       procedure PrepareHostSockets(const aSockets:TRNLHostSockets); override;
+       function SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean; override;
       public
        constructor Create(const aInstance:TRNLInstance;const aPrimary:TRNLNetwork;
                           const aSteam:TRNLSteamNetwork); reintroduce;
@@ -8619,6 +8639,7 @@ type PRNLVersion=^TRNLVersion;
        // number and in nothing else, so there is no branching over field positions anywhere.
        class function AuthenticationRequestPayloadSize(const aWithCertificate:boolean):TRNLSizeUInt; static;
        class function AuthenticationResponsePayloadSize(const aWithCertificate:boolean):TRNLSizeUInt; static;
+       procedure ReleaseSockets;
        // Which of this host's sockets serves that address family, or -1 if none does
        function FindSocketForAddressFamily(const aAddress:TRNLAddress):TRNLSizeInt;
        function SendPacket(const aAddress:TRNLAddress;const aData;const aDataLength:TRNLSizeUInt):TRNLNetworkSendResult;
@@ -27165,9 +27186,144 @@ begin
 
 end;
 
+type // RFC 5280 iPAddress is four or sixteen octets in network order.
+     TRNLX509IPAddress=array[0..SizeOf(TRNLUInt64)*2-1] of TRNLUInt8;
+
+// The certificate format has no ports, interface scopes or DNS resolution. A dotted IPv4
+// suffix takes the last four bytes of an IPv6 address, including an IPv4-mapped address.
+function RNLX509ParseIP(const aName:TRNLRawByteString;out aBytes:TRNLX509IPAddress):TRNLSizeInt;
+var Position,Count,Gap,Start,Value,Remaining:TRNLSizeInt;
+
+ // Decimal octets have a unique spelling, with no octal prefixes.
+ function ReadIPv4:boolean;
+ var Octet,First,Number:TRNLSizeInt;
+ begin
+  result:=false;
+  for Octet:=0 to 3 do begin
+   First:=Position;
+   Number:=0;
+   while (Position<=length(aName)) and (aName[Position] in ['0'..'9']) do begin
+    Number:=(Number*10)+ord(aName[Position])-ord('0');
+    inc(Position);
+    if (Number>255) or ((Position>First+1) and (aName[First]='0')) then begin
+     exit;
+    end;
+   end;
+
+   // The final octet must also terminate the whole address.
+   if Position=First then begin
+    exit;
+   end;
+   aBytes[Count+Octet]:=TRNLUInt8(Number);
+   if Octet<3 then begin
+    if (Position>length(aName)) or (aName[Position]<>'.') then begin
+     exit;
+    end;
+    inc(Position);
+   end;
+  end;
+  result:=Position>length(aName);
+ end;
+
+begin
+ result:=0;
+ Position:=1;
+ Count:=0;
+ if (length(aName)<2) or (length(aName)>45) then begin
+  exit;
+ end;
+ if Pos(':',aName)=0 then begin
+  if ReadIPv4 then begin
+   result:=4;
+  end;
+  exit;
+ end;
+
+ // A single double colon reserves at least one group of two zero bytes.
+ Gap:=-1;
+ if aName[1]=':' then begin
+  if aName[2]<>':' then begin
+   exit;
+  end;
+  Gap:=0;
+  Position:=3;
+ end;
+ while Position<=length(aName) do begin
+  if Count>=SizeOf(aBytes) then begin
+   exit;
+  end;
+  Start:=Position;
+  Value:=0;
+  while (Position<=length(aName)) and not (aName[Position] in [':','.']) do begin
+   if Position-Start>=4 then begin
+    exit;
+   end;
+   Value:=Value shl 4;
+   case aName[Position] of
+    '0'..'9':begin
+     inc(Value,ord(aName[Position])-ord('0'));
+    end;
+    'a'..'f':begin
+     inc(Value,ord(aName[Position])-ord('a')+10);
+    end;
+    'A'..'F':begin
+     inc(Value,ord(aName[Position])-ord('A')+10);
+    end;
+    else begin
+     exit;
+    end;
+   end;
+   inc(Position);
+  end;
+  if Position=Start then begin
+   exit;
+  end;
+
+  // A dot changes the interpretation of the digits just read.
+  if (Position<=length(aName)) and (aName[Position]='.') then begin
+   Position:=Start;
+   if (Count>SizeOf(aBytes)-4) or not ReadIPv4 then begin
+    exit;
+   end;
+   inc(Count,4);
+   break;
+  end;
+  aBytes[Count]:=TRNLUInt8(Value shr 8);
+  aBytes[Count+1]:=TRNLUInt8(Value and $ff);
+  inc(Count,2);
+  if Position<=length(aName) then begin
+   inc(Position);
+   if Position>length(aName) then begin
+    exit;
+   end;
+   if aName[Position]=':' then begin
+    if Gap>=0 then begin
+     exit;
+    end;
+    Gap:=Count;
+    inc(Position);
+   end;
+  end;
+ end;
+
+ // The omitted groups are known once all explicit groups have been counted.
+ Remaining:=SizeOf(aBytes)-Count;
+ if (Gap>=0) and (Remaining>0) then begin
+  if Count>Gap then begin
+   Move(aBytes[Gap],aBytes[Gap+Remaining],Count-Gap);
+  end;
+  FillChar(aBytes[Gap],Remaining,#0);
+ end else if (Gap>=0) or (Remaining<>0) then begin
+  exit;
+ end;
+ result:=SizeOf(aBytes);
+end;
+
 class function TRNLX509.MatchesHostName(const aCertificate:TRNLX509Certificate;
                                         const aHostName:TRNLRawByteString):boolean;
 var Names:TRNLASN1Reader;
+    Address:TRNLX509IPAddress;
+    AddressSize:TRNLSizeInt;
     Presented:PRNLUInt8Array;
     PresentedSize,Index,HostSize:TRNLSizeInt;
     Tag:TRNLUInt8;
@@ -27264,13 +27420,27 @@ begin
   end;
  end;
 
+ // A DNS wildcard must never authenticate a numeric IP reference identifier.
+ AddressSize:=0;
+ if not TRNLTLS13ClientHello.IsHostName(aHostName) then begin
+  AddressSize:=RNLX509ParseIP(aHostName,Address);
+  if AddressSize=0 then begin
+   exit;
+  end;
+ end;
  Names.Initialize(aCertificate.SubjectAlternativeNames^[0],aCertificate.SubjectAlternativeNamesSize);
  while not Names.AtEnd do begin
   if not Names.ReadAny(Tag,Contents) then begin
    result:=false;
    exit;
   end;
-  if Tag=TRNLX509Certificate.GENERAL_NAME_DNS then begin
+  if (AddressSize>0) and (Tag=TRNLX509Certificate.GENERAL_NAME_IP_ADDRESS) then begin
+   Contents.Rest(Presented,PresentedSize);
+   if (PresentedSize=AddressSize) and TRNLMemory.SecureIsEqual(Presented^[0],Address,AddressSize) then begin
+    result:=true;
+    exit;
+   end;
+  end else if (AddressSize=0) and (Tag=TRNLX509Certificate.GENERAL_NAME_DNS) then begin
    Contents.Rest(Presented,PresentedSize);
    if OneNameMatches then begin
     result:=true;
@@ -30417,6 +30587,475 @@ begin
 end;
 
 
+// The same clock supplies certificate checks in the HTTP client.
+function RNLWallClockUnixSeconds:TRNLInt64; forward;
+
+type // A bounded DER encoder for one X.509 certificate or PKCS #8 private key.
+     TRNLX509Writer=record
+      private
+       const MaximumDepth=12;
+       type TMarks=array[0..MaximumDepth-1] of TRNLSizeInt;
+      private
+       fMarks:TMarks;
+       fDepth:TRNLSizeInt;
+      public
+       Writer:TRNLTLSWriter;
+       procedure Initialize(out aData;const aCapacity:TRNLSizeInt);
+       procedure Open(const aTag:TRNLUInt8);
+       procedure Finish(const aCount:TRNLSizeInt=1);
+       procedure Element(const aTag:TRNLUInt8;const aData;const aSize:TRNLSizeInt);
+       procedure SmallInteger(const aValue:TRNLUInt8);
+       procedure BitString(const aData;const aSize:TRNLSizeInt);
+       procedure Time(const aSeconds:TRNLInt64);
+       procedure KeyAlgorithm;
+       procedure Extension(const aOID;const aSize:TRNLSizeInt;const aCritical:boolean);
+       function PEM(const aLabel:TRNLRawByteString):TRNLRawByteString;
+     end;
+
+// The caller owns the storage and can erase it after encoding a private key.
+procedure TRNLX509Writer.Initialize(out aData;const aCapacity:TRNLSizeInt);
+begin
+ Writer.Initialize(aData,aCapacity);
+ fDepth:=0;
+end;
+
+// Three reserved length bytes suffice for the entire bounded output.
+procedure TRNLX509Writer.Open(const aTag:TRNLUInt8);
+begin
+ if fDepth>=MaximumDepth then begin
+  raise ERNL.Create('X.509 nesting limit exceeded');
+ end;
+ Writer.WriteUInt8(aTag);
+ fMarks[fDepth]:=Writer.Size;
+ inc(fDepth);
+ Writer.WriteUInt24(0);
+end;
+
+// DER uses the shortest possible definite length. Only the completed contents move.
+procedure TRNLX509Writer.Finish(const aCount:TRNLSizeInt);
+var Index,Mark,Size,Shift:TRNLSizeInt;
+begin
+ for Index:=1 to aCount do begin
+  if (fDepth=0) or not Writer.Valid then begin
+   raise ERNL.Create('Invalid or oversized X.509 element');
+  end;
+  dec(fDepth);
+  Mark:=fMarks[fDepth];
+  Size:=Writer.Size-Mark-3;
+
+  // Long lengths carry one or two big-endian octets.
+  if Size<128 then begin
+   Writer.fData^[Mark]:=TRNLUInt8(Size);
+   Shift:=2;
+  end else if Size<256 then begin
+   Writer.fData^[Mark]:=$81;
+   Writer.fData^[Mark+1]:=TRNLUInt8(Size);
+   Shift:=1;
+  end else begin
+   Writer.fData^[Mark]:=$82;
+   TRNLMemoryAccess.StoreBigEndianUInt16(Writer.fData^[Mark+1],TRNLUInt16(Size));
+   Shift:=0;
+  end;
+  if (Shift>0) and (Size>0) then begin
+   Move(Writer.fData^[Mark+3],Writer.fData^[Mark+3-Shift],Size);
+  end;
+  dec(Writer.fPosition,Shift);
+ end;
+end;
+
+// A primitive value has no nested tags.
+procedure TRNLX509Writer.Element(const aTag:TRNLUInt8;const aData;const aSize:TRNLSizeInt);
+begin
+ Open(aTag);
+ Writer.WriteBytes(aData,aSize);
+ Finish;
+end;
+
+// Version and path length are nonnegative single-octet integers.
+procedure TRNLX509Writer.SmallInteger(const aValue:TRNLUInt8);
+begin
+ Element(TRNLASN1Reader.TAG_INTEGER,aValue,1);
+end;
+
+// Both public points and signatures occupy an integral number of bytes.
+procedure TRNLX509Writer.BitString(const aData;const aSize:TRNLSizeInt);
+begin
+ Open(TRNLASN1Reader.TAG_BIT_STRING);
+ Writer.WriteUInt8(0);
+ Writer.WriteBytes(aData,aSize);
+ Finish;
+end;
+
+// RFC 5280 uses UTCTime through 2049 and GeneralizedTime thereafter, always in UTC.
+procedure TRNLX509Writer.Time(const aSeconds:TRNLInt64);
+var Year,Month,Day:TRNLUInt16;
+    Tag:TRNLUInt8;
+
+ // Every field contains two ASCII digits, including seconds.
+ procedure Pair(const aNumber:TRNLInt64);
+ begin
+  Writer.WriteUInt8(TRNLUInt8(ord('0')+(aNumber div 10)));
+  Writer.WriteUInt8(TRNLUInt8(ord('0')+(aNumber mod 10)));
+ end;
+
+begin
+ DecodeDate((aSeconds div 86400)+25569,Year,Month,Day);
+ if Year<2050 then begin
+  Tag:=TRNLASN1Reader.TAG_UTC_TIME;
+ end else begin
+  Tag:=TRNLASN1Reader.TAG_GENERALIZED_TIME;
+ end;
+
+ // Integer division keeps the clock independent of locale and daylight saving time.
+ Open(Tag);
+ if Year>=2050 then begin
+  Pair(Year div 100);
+ end;
+ Pair(Year mod 100);
+ Pair(Month);
+ Pair(Day);
+ Pair((aSeconds div 3600) mod 24);
+ Pair((aSeconds div 60) mod 60);
+ Pair(aSeconds mod 60);
+ Writer.WriteUInt8(ord('Z'));
+ Finish;
+end;
+
+// SubjectPublicKeyInfo and PrivateKeyInfo use the same named curve.
+procedure TRNLX509Writer.KeyAlgorithm;
+begin
+ Open(TRNLASN1Reader.TAG_SEQUENCE);
+ Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,RNLX509OIDECPublicKey,SizeOf(RNLX509OIDECPublicKey));
+ Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,RNLX509OIDPrime256v1,SizeOf(RNLX509OIDPrime256v1));
+ Finish;
+end;
+
+// The caller writes the extension-specific DER inside the OCTET STRING.
+procedure TRNLX509Writer.Extension(const aOID;const aSize:TRNLSizeInt;const aCritical:boolean);
+const Critical:TRNLUInt8=$ff;
+begin
+ Open(TRNLASN1Reader.TAG_SEQUENCE);
+ Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,aOID,aSize);
+ if aCritical then begin
+  Element(TRNLASN1Reader.TAG_BOOLEAN,Critical,1);
+ end;
+ Open(TRNLASN1Reader.TAG_OCTET_STRING);
+end;
+
+// RFC 7468 wraps the base64 body at 64 characters. A single allocation holds the final text.
+function TRNLX509Writer.PEM(const aLabel:TRNLRawByteString):TRNLRawByteString;
+const Width=64;
+var Header,Footer,Encoded:TRNLRawByteString;
+    First,Position,Count:TRNLSizeInt;
+begin
+ if (fDepth<>0) or (not Writer.Valid) or (Writer.Size=0) then begin
+  raise ERNL.Create('Incomplete DER data');
+ end;
+ Header:='-----BEGIN '+aLabel+'-----'#10;
+ Footer:='-----END '+aLabel+'-----'#10;
+ Encoded:=TRNLBase64.Encode(Writer.fData^[0],Writer.Size);
+ try
+  SetLength(result,length(Header)+length(Encoded)+((length(Encoded)+Width-1) div Width)+length(Footer));
+  Move(Header[1],result[1],length(Header));
+  Position:=length(Header)+1;
+
+  // The encoded body can contain private material.
+  First:=1;
+  while First<=length(Encoded) do begin
+   Count:=Min(Width,length(Encoded)-First+1);
+   Move(Encoded[First],result[Position],Count);
+   inc(Position,Count);
+   result[Position]:=#10;
+   inc(Position);
+   inc(First,Count);
+  end;
+  Move(Footer[1],result[Position],length(Footer));
+ finally
+  FillChar(Encoded[1],length(Encoded),#0);
+ end;
+end;
+
+// Only concrete ASCII host names belong in generated certificates. International names use
+// their A-label form. Numeric addresses have a separate GeneralName encoding.
+procedure RNLX509WriteName(var aDER:TRNLX509Writer;const aName:TRNLRawByteString);
+var Index,LabelSize,AddressSize:TRNLSizeInt;
+    Address:TRNLX509IPAddress;
+begin
+ if (length(aName)=0) or (length(aName)>253) then begin
+  raise ERNL.Create('Invalid subject alternative name length');
+ end;
+ if not TRNLTLS13ClientHello.IsHostName(aName) then begin
+  AddressSize:=RNLX509ParseIP(aName,Address);
+  if AddressSize=0 then begin
+   raise ERNL.Create('Invalid IP subject alternative name');
+  end;
+  aDER.Element(TRNLX509Certificate.GENERAL_NAME_IP_ADDRESS,Address,AddressSize);
+  exit;
+ end;
+
+ // Empty labels, wildcards, delimiters and embedded NULs are invalid inputs.
+ LabelSize:=0;
+ for Index:=1 to length(aName) do begin
+  if aName[Index]='.' then begin
+   if (LabelSize=0) or (aName[Index-1]='-') then begin
+    raise ERNL.Create('Invalid DNS label');
+   end;
+   LabelSize:=0;
+  end else begin
+   if (LabelSize>=63) or ((LabelSize=0) and (aName[Index]='-')) or
+      not (aName[Index] in ['a'..'z','A'..'Z','0'..'9','-']) then begin
+    raise ERNL.Create('Invalid DNS subject alternative name');
+   end;
+   inc(LabelSize);
+  end;
+ end;
+ if (LabelSize=0) or (aName[length(aName)]='-') then begin
+  raise ERNL.Create('Invalid final DNS label');
+ end;
+ aDER.Element(TRNLX509Certificate.GENERAL_NAME_DNS,aName[1],length(aName));
+end;
+
+// A direct trust anchor can opt into keyCertSign with a zero subordinate CA depth.
+// The default identity only signs TLS and DTLS handshakes.
+procedure RNLX509WriteExtensions(var aDER:TRNLX509Writer;const aNames:array of TRNLRawByteString;
+                                 const aPoint:TRNLTLS13Point;const aAuthority:boolean);
+const // id-ce-subjectKeyIdentifier and the DER representation of TRUE.
+      KeyIdentifierOID:TRNLRawByteString=#$55#$1d#$0e;
+      Enabled:TRNLUInt8=$ff;
+var KeyIdentifier:TRNLSHA1Hash;
+    Index:TRNLSizeInt;
+begin
+ aDER.Open(TRNLASN1Reader.TAG_CONTEXT_3);
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ aDER.Extension(RNLX509OIDBasicConstraints,SizeOf(RNLX509OIDBasicConstraints),true);
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ if aAuthority then begin
+  aDER.Element(TRNLASN1Reader.TAG_BOOLEAN,Enabled,1);
+  aDER.SmallInteger(0);
+ end;
+ aDER.Finish(3);
+
+ // The first byte of a BIT STRING gives the number of unused low bits.
+ aDER.Extension(RNLX509OIDKeyUsage,SizeOf(RNLX509OIDKeyUsage),true);
+ aDER.Open(TRNLASN1Reader.TAG_BIT_STRING);
+ if aAuthority then begin
+  aDER.Writer.WriteUInt16($0284);
+ end else begin
+  aDER.Writer.WriteUInt16($0780);
+ end;
+ aDER.Finish(3);
+ aDER.Extension(RNLX509OIDExtendedKeyUsage,SizeOf(RNLX509OIDExtendedKeyUsage),false);
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ aDER.Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,RNLX509OIDServerAuthentication,
+              SizeOf(RNLX509OIDServerAuthentication));
+ aDER.Finish(3);
+
+ // RFC 5280 section 4.2.1.2 method 1 hashes the public point without the unused-bit count.
+ TRNLSHA1.Process(KeyIdentifier,aPoint,SizeOf(aPoint));
+ aDER.Extension(KeyIdentifierOID[1],length(KeyIdentifierOID),false);
+ aDER.Element(TRNLASN1Reader.TAG_OCTET_STRING,KeyIdentifier,SizeOf(KeyIdentifier));
+ aDER.Finish(2);
+ aDER.Extension(RNLX509OIDSubjectAltName,SizeOf(RNLX509OIDSubjectAltName),false);
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ for Index:=0 to high(aNames) do begin
+  RNLX509WriteName(aDER,aNames[Index]);
+ end;
+ aDER.Finish(3);
+ aDER.Finish(2);
+end;
+
+// The outer PKCS #8 algorithm supplies the curve for the embedded RFC 5915 ECPrivateKey.
+procedure RNLX509WriteKey(var aDER:TRNLX509Writer;const aScalar:TRNLTLS13Scalar;const aPoint:TRNLTLS13Point);
+begin
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ aDER.SmallInteger(0);
+ aDER.KeyAlgorithm;
+ aDER.Open(TRNLASN1Reader.TAG_OCTET_STRING);
+ aDER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+ aDER.SmallInteger(1);
+ aDER.Element(TRNLASN1Reader.TAG_OCTET_STRING,aScalar,SizeOf(aScalar));
+ aDER.Open(TRNLASN1Reader.TAG_CONTEXT_1);
+ aDER.BitString(aPoint,SizeOf(aPoint));
+ aDER.Finish(4);
+end;
+
+// The signed bytes include the complete TBSCertificate tag and length.
+class function TRNLTLS13ServerCredentials.CreateSelfSigned(const aCommonName:TRNLRawByteString;
+                                                           const aNames:array of TRNLRawByteString;
+                                                           out aCertificatePEM,aPrivateKeyPEM:TRNLRawByteString;
+                                                           const aCertificateAuthority:boolean;
+                                                           const aValidDays:TRNLInt32;
+                                                           const aNowSecondsSinceUnixEpoch:TRNLInt64):
+                                                            TRNLTLS13ServerCredentials;
+const // The last representable UTC second is 9999-12-31 23:59:59.
+      LastSecond=TRNLInt64(253402300799);
+      CommonNameOID:TRNLRawByteString=#$55#$04#$03;
+      MaximumSignatureSize=(2*TRNLP256.ElementSize)+8;
+type // A nonzero positive serial and a DER ECDSA signature.
+     TSerial=array[0..SizeOf(TRNLUInt64)-1] of TRNLUInt8;
+     TSignature=array[0..MaximumSignatureSize-1] of TRNLUInt8;
+var Generator:TRNLRandomGenerator;
+    DER:TRNLX509Writer;
+    Buffer:TRNLUInt8DynamicArray;
+    Entry:TRNLX509ChainEntry;
+    Curve:TRNLECCurve;
+    PrivateKey:TRNLECFieldElement;
+    Scalar:TRNLTLS13Scalar;
+    Point:TRNLTLS13Point;
+    Serial:TSerial;
+    Signature:TSignature;
+    Index,Start,SignatureSize:TRNLSizeInt;
+    Issued,Expires:TRNLInt64;
+
+ // A self-signed certificate has byte-identical issuer and subject names.
+ procedure DistinguishedName;
+ begin
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.Open(TRNLASN1Reader.TAG_SET);
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,CommonNameOID[1],length(CommonNameOID));
+  DER.Element(TRNLASN1Reader.TAG_UTF8_STRING,aCommonName[1],length(aCommonName));
+  DER.Finish(3);
+ end;
+
+ // ECDSA with SHA-256 has absent parameters in both algorithm identifiers.
+ procedure SignatureAlgorithm;
+ begin
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.Element(TRNLASN1Reader.TAG_OBJECT_IDENTIFIER,RNLX509OIDECDSAWithSHA256,SizeOf(RNLX509OIDECDSAWithSHA256));
+  DER.Finish;
+ end;
+
+begin
+ aCertificatePEM:='';
+ aPrivateKeyPEM:='';
+ if (length(aCommonName)<1) or (length(aCommonName)>64) or (length(aNames)=0) then begin
+  raise ERNL.Create('Expected a common name and at least one subject alternative name');
+ end;
+ for Index:=1 to length(aCommonName) do begin
+  if not (aCommonName[Index] in [#32..#126]) then begin
+   raise ERNL.Create('Expected a printable ASCII common name');
+  end;
+ end;
+
+ // An hour of tolerance allows a client clock to lag behind the issuing machine.
+ Issued:=aNowSecondsSinceUnixEpoch;
+ if Issued=0 then begin
+  Issued:=RNLWallClockUnixSeconds;
+ end;
+ if (Issued<3600) or (aValidDays<1) or (Issued>LastSecond-(TRNLInt64(aValidDays)*86400)) then begin
+  raise ERNL.Create('Invalid certificate validity interval');
+ end;
+ Expires:=Issued+(TRNLInt64(aValidDays)*86400);
+ SetLength(Buffer,High(TRNLUInt16));
+ Generator:=TRNLRandomGenerator.Create;
+ try
+  TRNLP256.GenerateKeyPair(Generator,Scalar,Point);
+  Curve:=TRNLP256.Curve;
+  TRNLEC.FromBigEndian(PrivateKey,Scalar,Curve.Limbs);
+
+  // The serial is positive and minimally encoded, retaining a sign byte only when required.
+  repeat
+   Generator.GetRandomBytes(Serial,SizeOf(Serial));
+   Serial[0]:=Serial[0] and $7f;
+   Index:=0;
+   while (Index<high(Serial)) and (Serial[Index]=0) and (Serial[Index+1]<$80) do begin
+    inc(Index);
+   end;
+  until (Index<high(Serial)) or (Serial[Index]<>0);
+  DER.Initialize(Buffer[0],length(Buffer));
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  Start:=DER.Writer.Size;
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.Open(TRNLASN1Reader.TAG_CONTEXT_0);
+  DER.SmallInteger(2);
+  DER.Finish;
+  DER.Element(TRNLASN1Reader.TAG_INTEGER,Serial[Index],length(Serial)-Index);
+  SignatureAlgorithm;
+  DistinguishedName;
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.Time(Issued-3600);
+  DER.Time(Expires);
+  DER.Finish;
+  DistinguishedName;
+
+  // SubjectPublicKeyInfo and the extensions are part of the signature.
+  DER.Open(TRNLASN1Reader.TAG_SEQUENCE);
+  DER.KeyAlgorithm;
+  DER.BitString(Point,SizeOf(Point));
+  DER.Finish;
+  RNLX509WriteExtensions(DER,aNames,Point,aCertificateAuthority);
+  DER.Finish;
+  if not Sign(Curve,PrivateKey,Buffer[Start],DER.Writer.Size-Start,Signature,SignatureSize) then begin
+   raise ERNL.Create('Could not sign the X.509 certificate');
+  end;
+  SignatureAlgorithm;
+  DER.BitString(Signature,SignatureSize);
+  DER.Finish;
+  Entry.Data:=@Buffer[0];
+  Entry.Size:=DER.Writer.Size;
+
+  // The credentials copy the DER leaf before the same buffer holds the private key.
+  result:=TRNLTLS13ServerCredentials.Create([Entry],Scalar,SizeOf(Scalar));
+  try
+   aCertificatePEM:=DER.PEM('CERTIFICATE');
+   DER.Initialize(Buffer[0],length(Buffer));
+   RNLX509WriteKey(DER,Scalar,Point);
+   aPrivateKeyPEM:=DER.PEM('PRIVATE KEY');
+  except
+   result.Free;
+   raise;
+  end;
+ finally
+  FillChar(Buffer[0],length(Buffer),#0);
+  FillChar(Scalar,SizeOf(Scalar),#0);
+  TRNLEC.Zero(PrivateKey);
+  Generator.Free;
+ end;
+end;
+
+// Only the local leaf is inspected. Trust in a remote chain is a separate verification step.
+function TRNLTLS13ServerCredentials.Covers(const aNames:array of TRNLRawByteString;
+                                           const aMinimumRemainingSeconds,aNowSecondsSinceUnixEpoch:TRNLInt64):boolean;
+var Leaf:TRNLX509Certificate;
+    Clock:TRNLInt64;
+    Index:TRNLSizeInt;
+begin
+ result:=false;
+ Clock:=aNowSecondsSinceUnixEpoch;
+ if Clock=0 then begin
+  Clock:=RNLWallClockUnixSeconds;
+ end;
+ if (length(aNames)=0) or (Clock<=0) or (aMinimumRemainingSeconds<0) or
+    (not Leaf.Parse(fLeaf.Data^[0],fLeaf.Size)) or (Clock<Leaf.NotBefore) or
+    (Clock>=Leaf.NotAfter) or ((Leaf.NotAfter-Clock)<=aMinimumRemainingSeconds) then begin
+  exit;
+ end;
+
+ // A changed interface list requires renewal only for names that the leaf does not cover.
+ for Index:=0 to high(aNames) do begin
+  if not TRNLX509.MatchesHostName(Leaf,aNames[Index]) then begin
+   exit;
+  end;
+ end;
+ result:=true;
+end;
+
+// The digest covers exactly the certificate bytes sent in the first chain entry.
+function TRNLTLS13ServerCredentials.FingerprintSHA256:TRNLRawByteString;
+var Hash:TRNLSHA256Hash;
+    Index:TRNLSizeInt;
+begin
+ TRNLSHA256.Process(Hash,fLeaf.Data^[0],fLeaf.Size);
+ result:='';
+ for Index:=0 to high(Hash) do begin
+  if Index>0 then begin
+   result:=result+':';
+  end;
+  result:=result+TRNLRawByteString(IntToHex(Hash[Index],2));
+ end;
+end;
+
 // The public point derived from the private scalar must be the one in the leaf certificate.
 constructor TRNLTLS13ServerCredentials.Create(const aChain:array of TRNLX509ChainEntry;
                                               const aPrivateKey;const aPrivateKeySize:TRNLSizeInt);
@@ -30493,6 +31132,11 @@ begin
  for Index:=0 to high(aChain) do begin
   Entry:=@aChain[Index];
   Writer.WriteUInt24(Entry^.Size);
+  // The leaf view borrows the immutable copy in this credential's TLS message.
+  if Index=0 then begin
+   fLeaf.Data:=@fCertificate[Writer.Size];
+   fLeaf.Size:=Entry^.Size;
+  end;
   Writer.WriteBytes(Entry^.Data^[0],Entry^.Size);
   Writer.WriteUInt16(0);
  end;
@@ -40912,6 +41556,17 @@ begin
  result:=false;
 end;
 
+// Native networks need no extra setup once the host has its final set of bound sockets.
+procedure TRNLNetwork.PrepareHostSockets(const aSockets:TRNLHostSockets);
+begin
+end;
+
+// Virtual transports may route a reserved destination independently of the OS socket family.
+function TRNLNetwork.SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean;
+begin
+ result:=(aSocket.Families and aAddress.GetAddressFamily)<>0;
+end;
+
 function TRNLNetwork.SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket;
 begin
  result:=RNL_SOCKET_NULL;
@@ -41634,24 +42289,46 @@ begin
  result:=fPrimary.SocketGetOption(aSocket,aOption,aValue);
 end;
 
-// A dual-stack socket and an IPv6-only socket each carry the corresponding Steam port.
-// An IPv4 socket alongside them stays a plain IP socket.
+// A virtual address only needs a Steam binding. Native addresses keep their IP family checks.
+function TRNLCompositeNetwork.SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean;
+begin
+ if TRNLSteamNetwork.IsSteamAddress(aAddress) then begin
+  result:=assigned(FindBinding(aSocket.Socket));
+ end else begin
+  result:=inherited SocketCanReach(aSocket,aAddress);
+ end;
+end;
+
+// A separate IPv6 socket retains its Steam channel. On IPv4-only systems the first bound
+// socket supplies the host port, including the ephemeral port chosen by the system.
+procedure TRNLCompositeNetwork.PrepareHostSockets(const aSockets:TRNLHostSockets);
+var Index:TRNLSizeInt;
+begin
+ for Index:=0 to length(aSockets)-1 do begin
+  if assigned(FindBinding(aSockets[Index].Socket)) then begin
+   exit;
+  end;
+ end;
+ if (length(aSockets)>0) and not AttachSteam(aSockets[0].Socket,aSockets[0].Family) then begin
+  raise ERNLSteamNetwork.Create('Cannot bind the Steam channel for the host port');
+ end;
+end;
+
+// IPv6 retains the original binding order. IPv4 waits until all requested families are known.
 function TRNLCompositeNetwork.SocketBind(const aSocket:TRNLSocket;const aAddress:PRNLAddress;
                                          const aFamily:TRNLAddressFamily):boolean;
+begin
+ result:=((not assigned(aAddress)) or not TRNLSteamNetwork.IsSteamAddress(aAddress^)) and
+         not assigned(FindBinding(aSocket)) and fPrimary.SocketBind(aSocket,aAddress,aFamily) and
+         ((aFamily<>RNL_IPV6) or AttachSteam(aSocket,aFamily));
+end;
+
+// The primary supplies the port. The Steam endpoint always uses its own virtual address space.
+function TRNLCompositeNetwork.AttachSteam(const aSocket:TRNLSocket;const aFamily:TRNLAddressFamily):boolean;
 var LocalAddress:TRNLAddress;
     SteamSocket:TRNLSocket;
     Binding:PBinding;
 begin
- result:=false;
- if (assigned(aAddress) and TRNLSteamNetwork.IsSteamAddress(aAddress^)) or
-    assigned(FindBinding(aSocket)) then begin
-  exit;
- end;
- result:=fPrimary.SocketBind(aSocket,aAddress,aFamily);
- if (not result) or (aFamily<>RNL_IPV6) then begin
-  exit;
- end;
-
  // An ephemeral port is only known after the primary socket has been bound.
  result:=false;
  if not fPrimary.SocketGetAddress(aSocket,LocalAddress,aFamily) then begin
@@ -48208,8 +48885,8 @@ begin
    // A pair whose socket cannot carry that candidate's address family is no path at all, and it must
    // not consume a slot of the round either
    if (fPeer.fHost.fSockets[SocketIndex].Socket<>RNL_SOCKET_NULL) and
-      ((fPeer.fHost.fSockets[SocketIndex].Families and
-        fPeer.fCandidateAddresses[CandidateIndex].GetAddressFamily)<>0) then begin
+      fPeer.fHost.fNetwork.SocketCanReach(fPeer.fHost.fSockets[SocketIndex],
+                                          fPeer.fCandidateAddresses[CandidateIndex]) then begin
     if fPeer.SendPacketToAddressOnSocket(SocketIndex,
                                          fPeer.fCandidateAddresses[CandidateIndex],
                                          fHandshakePacket,
@@ -53898,11 +54575,10 @@ begin
 
 end;
 
-destructor TRNLHost.Destroy;
+// A failed transport binding releases the same resources as a host shutdown.
+procedure TRNLHost.ReleaseSockets;
 var Index:TRNLInt32;
-    HostEvent:TRNLHostEvent;
 begin
-
  for Index:=0 to length(fSockets)-1 do begin
   if fSockets[Index].Socket<>RNL_SOCKET_NULL then begin
    fNetwork.SocketDestroy(fSockets[Index].Socket);
@@ -53912,6 +54588,13 @@ begin
 
  fSockets:=nil;
  fWaitSockets:=nil;
+end;
+
+destructor TRNLHost.Destroy;
+var HostEvent:TRNLHostEvent;
+begin
+
+ ReleaseSockets;
 
  try
   while fEventQueue.Dequeue(HostEvent) do begin
@@ -54143,13 +54826,11 @@ end;
 
 function TRNLHost.FindSocketForAddressFamily(const aAddress:TRNLAddress):TRNLSizeInt;
 var Index:TRNLSizeInt;
-    Family:TRNLInt64;
 begin
  result:=-1;
- Family:=aAddress.GetAddressFamily;
  for Index:=0 to length(fSockets)-1 do begin
   if (fSockets[Index].Socket<>RNL_SOCKET_NULL) and
-     ((fSockets[Index].Families and Family)<>0) then begin
+     fNetwork.SocketCanReach(fSockets[Index],aAddress) then begin
    result:=Index;
    exit;
   end;
@@ -54168,13 +54849,10 @@ function TRNLHost.SendPacketOnSocket(const aSocketIndex:TRNLSizeInt;
                                      const aData;
                                      const aDataLength:TRNLSizeUInt;
                                      const aRateLimiterAlreadyPassed:boolean=false):TRNLNetworkSendResult;
-var Socket:TRNLSocket;
-    Family:TRNLInt64;
+var Socket:PRNLHostSocket;
     SentLength:TRNLSizeInt;
     SocketIndex:TRNLSizeInt;
 begin
- Socket:=RNL_SOCKET_NULL;
- Family:=aAddress.GetAddressFamily;
  SocketIndex:=aSocketIndex;
  // Minus one, or a socket which cannot carry that family, means falling back to whichever can. That
  // is what every caller which does not care about the socket passes, and it is also the honest
@@ -54182,19 +54860,16 @@ begin
  if (SocketIndex<0) or
     (SocketIndex>=length(fSockets)) or
     (fSockets[SocketIndex].Socket=RNL_SOCKET_NULL) or
-    ((fSockets[SocketIndex].Families and Family)=0) then begin
+    not fNetwork.SocketCanReach(fSockets[SocketIndex],aAddress) then begin
   SocketIndex:=FindSocketForAddressFamily(aAddress);
  end;
- if (SocketIndex>=0) and (SocketIndex<length(fSockets)) then begin
-  Socket:=fSockets[SocketIndex].Socket;
-  Family:=fSockets[SocketIndex].Family;
- end;
- if Socket=RNL_SOCKET_NULL then begin
+ if SocketIndex<0 then begin
   result:=RNL_NETWORK_SEND_RESULT_ERROR;
  end else begin
+  Socket:=@fSockets[SocketIndex];
   if aRateLimiterAlreadyPassed or
      fOutgoingBandwidthRateLimiter.CanProceed(aDataLength shl 3,fTime) then begin
-   SentLength:=fNetwork.Send(Socket,@aAddress,aData,aDataLength,Family);
+   SentLength:=fNetwork.Send(Socket^.Socket,@aAddress,aData,aDataLength,Socket^.Family);
    if SentLength=TRNLSizeInt(aDataLength) then begin
     fOutgoingBandwidthRateLimiter.AddAmount(aDataLength shl 3,fTime);
     fOutgoingBandwidthRateTracker.AddUnits(aDataLength shl 3);
@@ -54455,8 +55130,15 @@ begin
   raise ERNLHost.Create('Empty Socket');
  end;
 
- if length(fSockets)>RNL_MAXIMUM_SOCKETS_PER_WAIT then begin
-  raise ERNLHost.Create('Too many sockets');
+ // A virtual port can still be occupied after the OS has accepted the native bind.
+ try
+  if length(fSockets)>RNL_MAXIMUM_SOCKETS_PER_WAIT then begin
+   raise ERNLHost.Create('Too many sockets');
+  end;
+  fNetwork.PrepareHostSockets(fSockets);
+ except
+  ReleaseSockets;
+  raise;
  end;
 
  SetLength(fWaitSockets,length(fSockets));
@@ -55393,18 +56075,8 @@ begin
 end;
 
 function TRNLHost.CanReachAddressFamily(const aAddress:TRNLAddress):boolean;
-var Index:TRNLSizeInt;
-    Family:TRNLAddressFamily;
 begin
- result:=false;
- Family:=aAddress.GetAddressFamily;
- for Index:=0 to length(fSockets)-1 do begin
-  if (fSockets[Index].Socket<>RNL_SOCKET_NULL) and
-     ((fSockets[Index].Families and Family)<>0) then begin
-   result:=true;
-   exit;
-  end;
- end;
+ result:=FindSocketForAddressFamily(aAddress)>=0;
 end;
 
 function TRNLHost.PunchCandidates(const aRemoteCandidates:TRNLCandidates):TRNLSizeInt;

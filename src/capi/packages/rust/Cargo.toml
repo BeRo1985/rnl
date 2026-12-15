@@ -1,0 +1,11 @@
+[package]
+name = "rnl-sys"
+version = "0.1.0"
+edition = "2021"
+license = "Zlib"
+description = "Raw bindings to the RNL networking library, C ABI v1"
+repository = "https://github.com/BeRo1985/rnl"
+links = "RNLC"
+include = ["src/**", "build.rs", "LICENSE", "README.md", "rnl.h"]
+
+[dependencies]

@@ -99,6 +99,7 @@ static void changed(SteamNetConnectionStatusChangedCallback_t *event) {
 }
 struct Link {
     ISteamNetworkingSockets *api;
+    bool flush = true;
     HSteamListenSocket listener;
     Link() {
         SteamDatagramErrMsg error;
@@ -120,6 +121,7 @@ struct Link {
     void send(int side, const Payload &data) {
         check(api->SendMessageToConnection(links[side], data.data(), data.size(),
                                            k_nSteamNetworkingSend_ReliableNoNagle, nullptr) == k_EResultOK);
+        if (flush) check(api->FlushMessagesOnConnection(links[side]) == k_EResultOK);
     }
     bool pump(int side, Payload &data) {
         if (!ready()) api->RunCallbacks();
@@ -211,6 +213,9 @@ int main(int argc, char **argv) {
     std::vector<int64_t> samples;
     samples.reserve(count);
     Link pair;
+#if defined(BENCH_GNS)
+    pair.flush = std::strcmp(argv[1], "gns-no-flush") != 0;
+#endif
     Payload data{}, buffer{};
     while (!pair.ready()) {
         pair.pump(1, buffer);

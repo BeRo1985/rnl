@@ -52,9 +52,10 @@ grep -q 'Invalid TLS private key length' mismatch.log
 
 # Port zero avoids collisions with other test runs.
 start_listener() {
-    cert=$4
+    cert=$1
+    shift
     : >address
-    ./httpsserver "$1" "$2" 0 "$3" >address &
+    ./httpsserver "$@" >address &
     server=$!
     for _ in {1..100}; do
         if grep -q '^https://localhost:[0-9]*/$' address 2>/dev/null; then
@@ -62,7 +63,7 @@ start_listener() {
         fi
         sleep 0.05
     done
-    url=$(cat address)
+    url=$(grep '^https://localhost:[0-9]*/$' address)
     port=${url#https://localhost:}
     port=${port%/}
     [[ $port =~ ^[0-9]+$ ]]
@@ -85,7 +86,7 @@ reject() {
     grep -qi 'alert' rejected
 }
 
-start_listener fullchain.pem prime256v1.key 6 root.pem
+start_listener root.pem fullchain.pem prime256v1.key 0 6
 reject -tls1_2
 reject -tls1_3 -alpn h2
 reject -tls1_3 -sigalgs rsa_pss_rsae_sha256
@@ -97,10 +98,25 @@ wait "$server"
 server=
 
 # P-384 is supported for signatures. A P-384-only initial share requires a retry for X25519.
-start_listener secp384r1.pem sec1.key 2 secp384r1.pem
+start_listener secp384r1.pem secp384r1.pem sec1.key 0 2
 request -servername localhost -groups P-384:X25519 -ciphersuites TLS_AES_256_GCM_SHA384 -msg -msgfile handshake
 [[ $(grep -c 'ClientHello' handshake) == 2 ]]
 request -servername localhost -groups X25519 -ciphersuites TLS_AES_128_GCM_SHA256
+wait "$server"
+server=
+
+# RNL creates this identity. OpenSSL checks the signature, names and digest independently.
+start_listener generated.pem --self-signed 0 2
+sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' address >"$cert"
+if grep -q 'PRIVATE KEY' address; then exit 1; fi
+digest=$(openssl x509 -in "$cert" -noout -sha256 -fingerprint | cut -d= -f2)
+grep -Fxq "SHA-256 $digest" address
+openssl verify -check_ss_sig -purpose sslserver -CAfile "$cert" -verify_hostname localhost "$cert"
+openssl verify -check_ss_sig -purpose sslserver -CAfile "$cert" -verify_ip ::1 "$cert"
+if openssl verify -CAfile "$cert" -verify_ip 127.0.0.2 "$cert" >rejected 2>&1; then exit 1; fi
+request -servername localhost
+curl -4 --noproxy '*' --max-time 15 --fail --silent --show-error --cacert "$cert" "https://127.0.0.1:$port/" |
+    grep -qx '{"status":"ok"}'
 wait "$server"
 server=
 echo 'HTTPS interoperability checks passed'

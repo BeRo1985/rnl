@@ -31,6 +31,8 @@ including a sequence number. The first 200 round trips warm up the process and a
 * [ENet](https://github.com/lsalzman/enet/tree/5a9c537fd464b3c6d3c55e1d3bd47588faf71b42) flushes after every send.
 * [LiteNetLib](https://github.com/RevenantX/LiteNetLib/tree/ba757dd805a7b223b5c928c45a21d53ed50923c7) uses manual updates and polling in [.NET Release mode](LiteEcho.cs).
 * [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets/tree/27706bd740db333167f4c6b7f7bf7723479f8aaa) uses IP connections and reliable sends with Nagle disabled. ICE is disabled in this build.
+  The `gns` run calls `FlushMessagesOnConnection` after every request and every reply and checks
+  the result. The same executable runs a second time as `gns-no-flush` with that call omitted.
 * [Yojimbo](https://github.com/mas-bandwidth/yojimbo/tree/5cbbe9497a99e3795dd676e1f64f15a080b1967e) sends packets on each update. Its loopback-only test uses `InsecureConnect` with a zero test key.
 
 [echo.cpp](echo.cpp) contains the four native adapters. All five clients poll continuously.
@@ -41,19 +43,21 @@ WAN latency, bandwidth, multi-client capacity or behavior under packet loss.
 ## Local results on 2026-12-15
 
 Linux x86-64, AMD Ryzen 9 5950X, FPC 3.3.1, GCC 16.2.1, .NET SDK 10.0.114.
-RNL used the working tree based on `0f5c4f2`. Each column is the median of three independent
+RNL used the working tree based on `7fe4127`. Each column is the median of three independent
 nearest-rank quantiles from 10,000 timed echoes each. All entries are **microseconds**.
 
 | Library | P50 | P95 | P99 | P99.9 |
 | --- | ---: | ---: | ---: | ---: |
-| RNL | 49.724 | 64.172 | 94.238 | 176.655 |
-| ENet | 19.036 | 27.121 | 37.160 | 79.601 |
-| LiteNetLib | 33.513 | 46.217 | 64.012 | 109.206 |
-| GameNetworkingSockets | 64.983 | 2189.759 | 3253.105 | 4978.003 |
-| Yojimbo | 57.740 | 70.093 | 93.928 | 166.014 |
+| RNL | 49.744 | 58.602 | 77.106 | 163.209 |
+| ENet | 19.237 | 27.953 | 35.337 | 59.633 |
+| LiteNetLib | 33.574 | 41.038 | 51.818 | 119.256 |
+| GameNetworkingSockets, flush | 67.528 | 2192.985 | 3257.933 | 5365.918 |
+| GameNetworkingSockets, no flush | 78.068 | 2208.655 | 3296.998 | 5413.518 |
+| Yojimbo | 58.391 | 80.833 | 109.107 | 204.618 |
 
-Only ten samples exceed the P99.9 rank per run. RNL's three P99.9 values were
-176.655, 131.490 and 451.536 µs. Background activity and scheduling can move these tails.
+GNS P95 remained near 2.2 ms in both runs. These results do not isolate the cause. The adapters
+run sequentially in a fixed order and share the machine with other processes. Only ten samples
+exceed the P99.9 rank per run. RNL's P99.9 values were 163.209, 111.131 and 180.872 µs.
 For 60 Hz updates under concurrent file traffic, see the [snapshot profile](../tests/README.md#snapshot-profile).
 
 <details>
@@ -61,20 +65,23 @@ For 60 Hz updates under concurrent file traffic, see the [snapshot profile](../t
 
 ```csv
 library,samples,median_us,p95_us,p99_us,p999_us
-rnl,10000,49.724,68.630,94.238,176.655
-enet,10000,19.016,27.121,37.160,79.601
-litenet,10000,32.863,46.217,69.151,232.711
-gns,10000,66.346,2190.741,3262.692,4978.003
-yojimbo,10000,57.850,64.763,85.001,127.111
-rnl,10000,49.665,58.140,78.499,131.490
-enet,10000,19.036,27.743,34.946,56.938
-litenet,10000,33.513,40.647,55.155,87.215
-gns,10000,64.983,2189.759,3253.105,5331.322
-yojimbo,10000,57.740,79.280,115.138,459.831
-rnl,10000,49.845,64.172,100.951,451.536
-enet,10000,19.066,26.871,38.914,100.691
-litenet,10000,33.944,52.470,64.012,109.206
-gns,10000,61.817,2186.563,3252.242,4336.408
-yojimbo,10000,57.690,70.093,93.928,166.014
+rnl,10000,49.724,58.602,77.106,163.209
+enet,10000,18.966,23.795,29.506,51.177
+litenet,10000,33.063,40.958,49.393,119.256
+gns,10000,66.516,2192.985,3257.933,5365.918
+gns-no-flush,10000,70.634,2192.885,3264.706,5367.671
+yojimbo,10000,58.391,80.833,109.107,162.919
+rnl,10000,49.744,58.131,72.928,111.131
+enet,10000,19.237,27.953,42.230,66.536
+litenet,10000,33.574,41.038,51.818,98.116
+gns,10000,67.528,2190.030,3254.517,4338.621
+gns-no-flush,10000,78.068,2208.655,3296.998,5420.511
+yojimbo,10000,57.769,77.347,93.347,204.618
+rnl,10000,50.305,73.419,87.566,180.872
+enet,10000,19.888,29.286,35.337,59.633
+litenet,10000,37.711,61.216,86.134,264.552
+gns,10000,102.554,2267.327,3809.198,5615.060
+gns-no-flush,10000,90.983,2229.215,3324.710,5413.518
+yojimbo,10000,58.661,87.826,151.407,1172.582
 ```
 </details>

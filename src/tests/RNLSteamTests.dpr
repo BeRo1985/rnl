@@ -28,6 +28,36 @@ uses {$ifdef unix}
      SysUtils,
      RNL;
 
+type // The primary still uses real IPv4 sockets when the system has no IPv6 stack.
+     TIPv4Network=class(TRNLRealNetwork)
+      public
+       constructor Create(const aInstance:TRNLInstance); override;
+       destructor Destroy; override;
+       function SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket; override;
+     end;
+
+// IPv4 uses the native resolver and socket implementation.
+constructor TIPv4Network.Create(const aInstance:TRNLInstance);
+begin
+ inherited Create(aInstance);
+end;
+
+// The base network owns all operating system resources.
+destructor TIPv4Network.Destroy;
+begin
+ inherited Destroy;
+end;
+
+// An unsupported address family fails at socket creation, before bind or option handling.
+function TIPv4Network.SocketCreate(const aType:TRNLSocketType;const aFamily:TRNLAddressFamily):TRNLSocket;
+begin
+ if aFamily=RNL_IPV6 then begin
+  result:=RNL_SOCKET_NULL;
+ end else begin
+  result:=inherited SocketCreate(aType,aFamily);
+ end;
+end;
+
 // A failed requirement ends this standalone test with the name of the failed operation.
 procedure Require(const aCondition:boolean;const aReason:TRNLString);
 begin
@@ -149,9 +179,54 @@ begin
  end;
 end;
 
+// The same host can retry its native bind after the conflicting virtual port becomes available.
+procedure TestBusyPort(const aInstance:TRNLInstance;const aSteam:TRNLSteamNetwork);
+var Primary:TIPv4Network;
+    Composite:TRNLCompositeNetwork;
+    Host:TRNLHost;
+    Socket:TRNLSocket;
+    Address:TRNLAddress;
+    Rejected:boolean;
+begin
+ Primary:=TIPv4Network.Create(aInstance);
+ Composite:=nil;
+ Host:=nil;
+ try
+  Composite:=TRNLCompositeNetwork.Create(aInstance,Primary,aSteam);
+  Host:=TRNLHost.Create(aInstance,Composite);
+  Socket:=aSteam.SocketCreate(RNL_SOCKET_TYPE_DATAGRAM,RNL_IPV6);
+  try
+   Require(aSteam.SocketBind(Socket,nil,RNL_IPV6),'Reserve virtual port');
+   Require(aSteam.SocketGetAddress(Socket,Address,RNL_IPV6),'Read reserved port');
+   Host.Address.Port:=Address.Port;
+
+   // Only the Steam endpoint is occupied.
+   Rejected:=false;
+   try
+    Host.Start(RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY);
+   except
+    on ERNLSteamNetwork do begin
+     Rejected:=true;
+    end;
+   end;
+   Require(Rejected and (Host.CountSockets=0),'Busy channel releases native socket');
+  finally
+   aSteam.SocketDestroy(Socket);
+  end;
+  Host.Start(RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY);
+  Require(Host.CountSockets=1,'Native port reusable');
+ finally
+  Host.Free;
+  Composite.Free;
+  Primary.Free;
+ end;
+end;
+
 // IPv4, IPv6 and Steam clients connect concurrently and exchange different payloads.
-procedure TestMixedHost(const aInstance:TRNLInstance;const aServer,aClient:TRNLSteamNetwork);
+procedure TestMixedHost(const aInstance:TRNLInstance;const aServer,aClient:TRNLSteamNetwork;
+                        const aIPv4Only:boolean);
 var Native:TRNLRealNetwork;
+    Probe:TRNLSocket;
     Composite:TRNLCompositeNetwork;
     Server,UDPClient,IPv6Client,SteamClient:TRNLHost;
     Address:TRNLAddress;
@@ -218,18 +293,28 @@ var Native:TRNLRealNetwork;
  end;
 
 begin
- Native:=TRNLRealNetwork.Create(aInstance);
+ if aIPv4Only then begin
+  Native:=TIPv4Network.Create(aInstance);
+ end else begin
+  Native:=TRNLRealNetwork.Create(aInstance);
+ end;
  Composite:=nil;
  Server:=nil;
  UDPClient:=nil;
  IPv6Client:=nil;
  SteamClient:=nil;
  try
-  // One dual-stack socket gives all three routes the same dynamically assigned destination port.
+  // Every available route shares the dynamically assigned destination port.
   Composite:=TRNLCompositeNetwork.Create(aInstance,Native,aServer);
   Server:=NewHost(Composite,RNL_HOST_ADDRESS_FAMILY_WORK_MODE_AUTOMATIC);
   UDPClient:=NewHost(Native,RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY);
-  IPv6Client:=NewHost(Native,RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV6_ONLY);
+  Probe:=Native.SocketCreate(RNL_SOCKET_TYPE_DATAGRAM,RNL_IPV6);
+  if Probe<>RNL_SOCKET_NULL then begin
+   Native.SocketDestroy(Probe);
+   IPv6Client:=NewHost(Native,RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV6_ONLY);
+  end else begin
+   writeln('Testing IPv4 and Steam without native IPv6');
+  end;
   SteamClient:=NewHost(aClient,RNL_HOST_ADDRESS_FAMILY_WORK_MODE_AUTOMATIC);
   Address:=RNL_ADDRESS_EMPTY;
   Address.Host:=RNL_HOST_IPV4_LOCALHOST;
@@ -238,7 +323,9 @@ begin
   UDPClient.Connect(Address,1);
   Address.Host:=RNL_HOST_ANY;
   Address.Host.Addr[15]:=1;
-  IPv6Client.Connect(Address,1);
+  if assigned(IPv6Client) then begin
+   IPv6Client.Connect(Address,1);
+  end;
   SteamClient.Connect(TRNLSteamNetwork.AddressFor(aServer.LocalSteamID,Address.Port),1);
 
   // Blocking waits on the server must wake for every input source.
@@ -246,21 +333,25 @@ begin
   SawUDP:=false;
   SawIPv6:=false;
   Deadline:=aInstance.Time+5000;
-  while (aInstance.Time<Deadline) and not (SawSteam and SawUDP and SawIPv6) do begin
+  while (aInstance.Time<Deadline) and not (SawSteam and SawUDP and (SawIPv6 or not assigned(IPv6Client))) do begin
    Service(Server,'');
    Service(UDPClient,'udp');
-   Service(IPv6Client,'ipv6');
+   if assigned(IPv6Client) then begin
+    Service(IPv6Client,'ipv6');
+   end;
    Service(SteamClient,'steam');
   end;
-  if not (SawUDP and SawSteam and SawIPv6) then begin
+  if not (SawUDP and SawSteam and (SawIPv6 or not assigned(IPv6Client))) then begin
    writeln('Server port ',Address.Port,', sockets ',Server.CountSockets,', peers ',Server.CountPeers,
            ', received ',Server.TotalReceivedPackets,', soft failures ',Server.TotalSoftSendFailures);
    writeln('UDP received ',UDPClient.TotalReceivedPackets,', soft failures ',UDPClient.TotalSoftSendFailures,
            ', Steam received ',SteamClient.TotalReceivedPackets,', soft failures ',SteamClient.TotalSoftSendFailures);
-   writeln('IPv6 received ',IPv6Client.TotalReceivedPackets,', soft failures ',IPv6Client.TotalSoftSendFailures);
+   if assigned(IPv6Client) then begin
+    writeln('IPv6 received ',IPv6Client.TotalReceivedPackets,', soft failures ',IPv6Client.TotalSoftSendFailures);
+   end;
   end;
   Require(SawUDP,'UDP reply missing');
-  Require(SawIPv6,'IPv6 reply missing');
+  Require(SawIPv6 or not assigned(IPv6Client),'IPv6 reply missing');
   Require(SawSteam,'Steam reply missing');
  finally
   SteamClient.Free;
@@ -293,7 +384,9 @@ begin
   Require(Server.LocalSteamID<>Client.LocalSteamID,'Distinct test identities');
   TestPorts(Server,Client);
   TestReservedAddress(Instance,Server);
-  TestMixedHost(Instance,Server,Client);
+  TestBusyPort(Instance,Server);
+  TestMixedHost(Instance,Server,Client,false);
+  TestMixedHost(Instance,Server,Client,true);
  finally
   Client.Free;
   Server.Free;

@@ -1,9 +1,9 @@
 # RNL C ABI v1
 
 [RNLC.dpr](RNLC.dpr) builds a shared library. [rnl.h](rnl.h) is the complete C99 header.
-It also declares C linkage for C++ clients. The original 13 entry points retain their ABI v1
-signatures. The eight transport and statistics functions are additive. Applications supporting
-older v1 libraries should check for the new symbols at load time before calling them.
+It also declares C linkage for C++ clients. The 40 entry points include all 21 previous ABI v1
+signatures. Applications supporting older v1 libraries should check for the additional symbols
+at load time before calling them.
 
 ## Build and test
 
@@ -36,12 +36,41 @@ calling convention. Public arguments are opaque pointers, fixed-width integers a
 The layout of `rnl_event` is four consecutive 32-bit unsigned integers. An incompatible change
 requires a new ABI version. Check `rnl_abi_version() == RNL_ABI_VERSION` when loading a library.
 
+## Local packages
+
+On Linux x86-64, run `bash src/capi/package.sh` from the repository root. The script builds
+the shared library, checks the exports, builds local packages, tests consumers in temporary
+directories and writes the artifacts and `SHA256SUMS` to `src/capi/build/dist/`. It does not
+publish packages. In addition to the native build tools, install zip, unzip, binutils, the
+.NET 10 SDK with .NET Standard 2.1 reference assemblies, Rust with Cargo, bindgen CLI, libclang,
+Python 3 with build, setuptools, wheel and pip. All package resolution is local.
+
+To include the Delphi DLLs, set absolute paths before running the script. It checks each
+architecture and export list with LLVM and generates import libraries with llvm-dlltool.
+
+```sh
+RNL_WIN32_DLL="$PWD/src/capi/build/win32/RNLC.dll" \
+RNL_WIN64_DLL="$PWD/src/capi/build/win64/RNLC.dll" bash src/capi/package.sh
+cd src/capi/build/dist
+sha256sum -c SHA256SUMS
+```
+
+| Artifact | Use |
+| --- | --- |
+| `rnl-native-0.1.0-*.zip` | Header, license and shared library. Windows archives include `RNLC.lib` and `RNLC.def`. |
+| `Rosseaux.RNL.0.1.0.nupkg` | Add the output directory as a local NuGet source. `Rosseaux.RNL.Native` exposes the C API and includes the packaged runtimes. |
+| `rnl-sys-0.1.0.crate` | Extract the archive and use a Cargo path dependency. Set `RNL_LIB_DIR` to the extracted native library directory and make that library available to the OS loader. |
+| `rosseaux_rnl-0.1.0-py3-none-linux_x86_64.whl` | Install the local wheel with pip. It bundles the Linux library. Import `lib` and the ctypes structures from `rosseaux_rnl`. |
+
+These are low-level bindings. Keep the owner and any callback objects alive for as long as
+the library can call them. The optional Steam runtime is supplied by the application.
+
 ## Transports
 
 | Constructor | Selection | Address family at start |
 | --- | --- | --- |
 | `rnl_host_create(channels)` | UDP | 4, 6 or 0 for both |
-| `rnl_host_create_ex(channels, transport, library, initialize_steam)` | `RNL_UDP`, `RNL_STEAM` or `RNL_COMPOSITE` | Steam needs 0 for automatic selection or 6 for IPv6 |
+| `rnl_host_create_ex(channels, transport, library, initialize_steam)` | `RNL_UDP`, `RNL_STEAM` or `RNL_COMPOSITE` | Composite supports 0, 4 and 6. Steam alone uses virtual addresses with 0 or 6. |
 | `rnl_host_create_turn(channels, transport, server, port, user, password, pin, pin_size)` | `RNL_TURN_UDP`, `RNL_TURN_TCP`, `RNL_TURN_DTLS` or `RNL_TURN_TLS` | 0 selects the resolved relay family, 4 or 6 must match |
 
 Use a trusted absolute UTF-8 Steam library path or pass NULL for the library beside the executable.
@@ -56,6 +85,59 @@ TURN copies credentials and resolves the server at construction. For DTLS or TLS
 32 raw bytes of the SHA-256 digest of the expected DER leaf certificate, with `pin_size = 32`.
 Pass NULL and zero for UDP or TCP. The relay allocation takes place during `rnl_host_start`.
 Failure returns `RNL_ERROR`. All C relay modes require a successful allocation.
+
+## Configuration and errors
+
+After a failed constructor, `RNL_ERROR` or `RNL_REJECTED`, copy `rnl_last_error()` on the calling
+thread. It returns a borrowed UTF-8 string of up to 511 bytes. A later error on that thread can
+overwrite it. Successful calls preserve the last diagnostic.
+
+Read the current configuration before changing it. The library validates the whole record
+before applying edits. The following example changes a two-channel host before binding it.
+
+```c
+int setup(rnl_host *host) {
+    rnl_host_config cfg;
+    if (rnl_host_get_config(host, &cfg, sizeof cfg) != RNL_OK) return RNL_ERROR;
+    cfg.channels = 2;
+    cfg.kinds[0] = RNL_RELIABLE_ORDERED;
+    cfg.kinds[1] = RNL_UNRELIABLE_ORDERED;
+    cfg.datagram_acks = RNL_ALLOWED;
+    cfg.max_peers = 32;
+    cfg.unreliable_age_ms = 80;
+    cfg.outgoing_bps = 2000000;
+    return rnl_host_configure(host, &cfg, sizeof cfg);
+}
+```
+
+`rnl_host_config` occupies 336 bytes. The fixed table holds all 32 channel kinds. The first
+`channels` entries are active. The getter works before and after start. The setter accepts
+the exact size before start. Both endpoints must agree on protocol ID, channel layout and
+compression. Boolean fields take 0 or 1. Durations ending in `_ms` use milliseconds, bandwidth
+uses bits per second and sizes use bytes. The getter reports the effective window sizes after
+RNL rounds up to powers of two. Use `rnl_host_bandwidth` for live rate changes.
+
+* `rnl_host_add_address` restricts the bind set to named interfaces. Port zero inherits the
+  host port. `rnl_host_add_relay` adds a host to the relay rate limiter.
+* `rnl_host_identity` imports a 32-byte Ed25519 seed and derives the public key.
+  `rnl_host_public_key` copies that key. `rnl_host_certificate` accepts RNL's native 104-byte
+  certificate. `rnl_host_add_authority` takes its issuer's 32-byte public key. Configure transcript
+  binding when using certificates. Use `rnl_host_time` with trusted Unix seconds and refresh
+  it during service. `current_time_minutes` counts minutes since 2026-01-01 UTC. Zero denotes
+  an unavailable clock, which causes verification of time-limited certificates to fail.
+* `rnl_host_validator` installs a synchronous callback per token kind before start. Return
+  exactly 1 to accept a 128-byte token. A null callback disables that check. `rnl_connect_ex`
+  copies optional connection and authentication tokens, a pinned responder public key and an
+  expected certificate subject. All four buffers have the fixed sizes in the header.
+* `rnl_dispatch` calls a handler for a single event and returns the same status as `rnl_poll`.
+  Callback arguments are borrowed. Avoid nested service, destruction or throwing across the C
+  boundary. `rnl_host_flush` runs one nonblocking service iteration. For interruptible hosts
+  another thread may call `rnl_host_interrupt` while the owner guarantees the host stays alive.
+* `rnl_peer_weight` sets a weight from 1 to 65535. `rnl_channel_configure` controls scheduling,
+  queue limits, replacement and message age. `rnl_channel_stats` fills a 72-byte snapshot with
+  effective settings, queue counters and the unfragmented payload limit.
+* `rnl_sendv` copies 1 to 65535 buffer slices into one message. The total must be nonzero.
+  The queue accepts or rejects the complete message. The caller retains all input buffers.
 
 ## Statistics
 

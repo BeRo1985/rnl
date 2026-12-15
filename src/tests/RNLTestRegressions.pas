@@ -6992,6 +6992,146 @@ begin
  end;
 end;
 
+// A local server can keep the same PEM identity until it gains a name or needs renewal.
+procedure TestSelfSignedServerCredentials;
+const // The backdated start is in 2049 and the end uses GeneralizedTime.
+      Issued=TRNLInt64(2524608000);
+      Day=86400;
+      CertificateLabel:TRNLRawByteString='-----BEGIN CERTIFICATE-----';
+      KeyLabel:TRNLRawByteString='-----BEGIN PRIVATE KEY-----';
+var Certificate,Key,OtherCertificate,OtherKey:TRNLRawByteString;
+    Fingerprint,MisleadingDNS:TRNLRawByteString;
+    Credentials,Loaded,Other:TRNLTLS13ServerCredentials;
+    Store:TRNLX509TrustStore;
+    Entry:TRNLX509ChainEntry;
+    Chain:TRNLX509.TChainEntries;
+    Leaf:TRNLX509Certificate;
+    Rejected:boolean;
+
+ // Malformed input must not yield usable key material.
+ procedure InvalidName(const aName:TRNLRawByteString);
+ var Invalid:TRNLTLS13ServerCredentials;
+     Text,Secret:TRNLRawByteString;
+     Failed:boolean;
+ begin
+  Failed:=false;
+  try
+   Invalid:=TRNLTLS13ServerCredentials.CreateSelfSigned('localhost',[aName],Text,Secret);
+   Invalid.Free;
+  except
+   on ERNL do begin
+    Failed:=true;
+   end;
+  end;
+  Check(Failed and (Text='') and (Secret=''),'invalid alternative name rejected');
+ end;
+
+begin
+ TestBegin('self-signed server credentials round-trip and cover DNS names and numeric addresses');
+ Store:=TRNLX509TrustStore.Create;
+ Credentials:=nil;
+ Loaded:=nil;
+ Other:=nil;
+ try
+  Credentials:=TRNLTLS13ServerCredentials.CreateSelfSigned('Local server',
+                                                           ['localhost','box.local','127.0.0.1','::1',
+                                                            '2001:db8::1234','::ffff:192.0.2.1'],
+                                                           Certificate,Key,false,730,Issued);
+  Check(Copy(Certificate,1,length(CertificateLabel))=CertificateLabel,'certificate PEM label');
+  Check(Copy(Key,1,length(KeyLabel))=KeyLabel,'unencrypted PKCS #8 label');
+  Fingerprint:=Credentials.FingerprintSHA256;
+  Check((length(Fingerprint)=95) and (Fingerprint[3]=':'),'SHA-256 fingerprint format');
+  Loaded:=TRNLTLS13ServerCredentials.FromPEM(Certificate,Key);
+  CheckEqualsRawByteString(Loaded.FingerprintSHA256,Fingerprint,'fingerprint survives PEM reload');
+
+  // A real signature verifies under the public key in the generated certificate.
+  if Check(Store.AddPEM(Certificate)=1,'one generated leaf') then begin
+   Entry:=Store[0];
+   if Check(Leaf.Parse(Entry.Data^[0],Entry.Size),'the generated leaf parses') then begin
+    Check(TRNLX509.IsIssuedBy(Leaf,Leaf) and TRNLX509.VerifySignature(Leaf,Leaf),'valid self-signature');
+    Check(Leaf.HasBasicConstraints and not Leaf.IsCertificateAuthority,'a leaf by default');
+    Check(Leaf.HasKeyUsage and (Leaf.KeyUsage=TRNLX509Certificate.KEY_USAGE_DIGITAL_SIGNATURE) and
+          Leaf.HasExtendedKeyUsage and Leaf.AllowsServerAuthentication,'server key usage');
+    CheckEqualsInt64(Leaf.NotBefore,Issued-3600,'one hour clock tolerance');
+    CheckEqualsInt64(Leaf.NotAfter,Issued+(730*Day),'valid for the requested interval');
+    FillChar(Chain,SizeOf(TRNLX509.TChainEntries),#0);
+    Chain[0]:=Entry;
+    Check(TRNLX509.VerifyChain(Chain,1,[Entry],1,'127.0.0.1',Issued,Leaf)=RNL_X509_VERDICT_ACCEPTED,
+          'an explicitly trusted leaf authenticates its IPv4 address');
+    Check(TRNLX509.VerifyChain(Chain,1,[],0,'localhost',Issued,Leaf)=RNL_X509_VERDICT_UNTRUSTED_ROOT,
+          'self-signing alone cannot establish trust');
+
+    // A numeric reference must match an iPAddress, even if a DNS entry has the same spelling.
+    MisleadingDNS:=' '#9'127.0.0.1';
+    MisleadingDNS[1]:=AnsiChar(TRNLX509Certificate.GENERAL_NAME_DNS);
+    Leaf.SubjectAlternativeNames:=@MisleadingDNS[1];
+    Leaf.SubjectAlternativeNamesSize:=length(MisleadingDNS);
+    Check(not TRNLX509.MatchesHostName(Leaf,'127.0.0.1'),'a DNS name cannot stand in for an IP address');
+   end;
+  end;
+
+  // IP comparison uses network bytes and DNS comparison is case insensitive.
+  Check(Loaded.Covers(['LOCALHOST','box.local','127.0.0.1','0:0:0:0:0:0:0:1',
+                       '2001:0DB8:0:0:0:0:0:1234','::ffff:c000:201'],30*Day,Issued),'all alternative names');
+  Check(not Loaded.Covers(['localhost','new.local'],0,Issued),'new DNS name requires renewal');
+  Check(not Loaded.Covers(['127.0.0.2'],0,Issued),'new IPv4 address requires renewal');
+  Check(not Loaded.Covers(['::2'],0,Issued),'new IPv6 address requires renewal');
+  Check(not Loaded.Covers(['localhost'],0,Issued-3601),'not yet valid');
+  Check(Loaded.Covers(['localhost'],30*Day,Issued+(700*Day)-1),'more than a month remains');
+  Check(not Loaded.Covers(['localhost'],30*Day,Issued+(700*Day)),'renew at the exact threshold');
+  Check(not Loaded.Covers(['localhost'],0,Issued+(730*Day)),'expired leaf');
+
+  // A local trust anchor uses the same server profile with explicit CA constraints.
+  Other:=TRNLTLS13ServerCredentials.CreateSelfSigned('Local server',['localhost'],OtherCertificate,OtherKey,true);
+  Check(Other.Covers(['localhost'],30*Day),'system time and default lifetime');
+  Check(Other.FingerprintSHA256<>Fingerprint,'new certificate has its own identity');
+  if Check(Store.AddPEM(OtherCertificate)=1,'another independent certificate') then begin
+   Entry:=Store[Store.Count-1];
+   Check(Leaf.Parse(Entry.Data^[0],Entry.Size) and TRNLX509.VerifySignature(Leaf,Leaf) and
+         Leaf.IsCertificateAuthority and Leaf.HasPathLengthConstraint and (Leaf.PathLengthConstraint=0) and
+         ((Leaf.KeyUsage and TRNLX509Certificate.KEY_USAGE_KEY_CERT_SIGN)<>0),'opt-in CA with path length zero');
+  end;
+  Rejected:=false;
+  try
+   TRNLTLS13ServerCredentials.FromPEM(Certificate,OtherKey).Free;
+  except
+   on ERNL do begin
+    Rejected:=true;
+   end;
+  end;
+  Check(Rejected,'a fresh key cannot open the earlier certificate');
+
+  // Malformed DNS and IP strings cannot add an unintended identity.
+  InvalidName('');
+  InvalidName('host'#0'.local');
+  InvalidName('host,IP:127.0.0.1');
+  InvalidName('a..b');
+  InvalidName('.example');
+  InvalidName('test-.example');
+  InvalidName('*.example');
+  InvalidName(TRNLRawByteString(StringOfChar('a',64))+'.example');
+  InvalidName('999.0.0.1');
+  InvalidName('127.00.0.1');
+  InvalidName('2001::db8::1');
+  InvalidName('::12345');
+  InvalidName('::ffff:192.0.2.300');
+  InvalidName('::1%lo');
+  InvalidName('1:2:3:4:5:6:7:8::');
+ finally
+  if length(Key)>0 then begin
+   FillChar(Key[1],length(Key),#0);
+  end;
+  if length(OtherKey)>0 then begin
+   FillChar(OtherKey[1],length(OtherKey),#0);
+  end;
+  Other.Free;
+  Loaded.Free;
+  Credentials.Free;
+  Store.Free;
+  TestEnd;
+ end;
+end;
+
 // Both real stream endpoints exchange the generated test chain, traffic updates and application data.
 procedure TestTLS13Server;
 const // A payload large enough to cross several record boundaries.
@@ -13602,6 +13742,7 @@ begin
  TestDTLSServer;
  TestTLS13HandshakeCompletesAgainstEveryHonestServer;
  TestTLS13HandshakeRefusesEveryBrokenServer;
+ TestSelfSignedServerCredentials;
  TestTLS13Server;
  TestHTTPClientAgainstALoopbackServer;
  TestDTLSPinnedRelayNeedsNoChainOrClock;

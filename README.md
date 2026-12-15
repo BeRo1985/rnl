@@ -47,7 +47,9 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
        - Replacement of pending state updates and per-channel expiration of unreliable messages
    - Optional datagram acknowledgments for mixed and unreliable traffic
    - [Bit packing and delta serialization](#application-payloads) in a separate Pascal unit
-   - [Versioned C API](src/capi/README.md) for transports, hosts, events, channels and traffic statistics
+   - [Versioned C API](src/capi/README.md) for transports, host and channel configuration, token
+     validators, polling or callbacks, scatter/gather sends, statistics and thread-local diagnostics
+       - [Local package builds](src/capi/README.md#local-packages) for native libraries, NuGet, Cargo and Python
        - [C#, Rust and Python examples](examples/bindings/README.md) with a binary echo and a Steam test
    - [Loopback benchmarks](src/benchmarks/README.md) and [snapshot latency and memory measurements](src/tests/README.md#snapshot-profile)
    - [CI matrix](src/tests/README.md#ci-matrix) for Linux, macOS and Windows. The workflow is kept locally and is not published on GitHub.
@@ -218,6 +220,8 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
      and key exchange groups as the client
        - ECDSA server certificates on P-256 or P-384, deterministic signatures (RFC 6979), PEM chains
          and unencrypted PKCS #8 or SEC 1 keys
+       - [Self-signed X.509 server certificates](#self-signed-server-certificates) with a fresh P-256
+         key, DNS and IP subject alternative names, PEM export and SHA-256 fingerprints
        - SNI, ALPN, a HelloRetryRequest for a missing key share, KeyUpdate in either direction and
          independent read and write shutdown
    - AES-GCM (NIST SP 800-38D)
@@ -428,9 +432,10 @@ Host.Connect(TRNLSteamNetwork.AddressFor(OwnerSteamID,23000),1);
   sessions for those IDs and filters traffic even on existing sessions. Call `RemovePeer` on leave
   and disconnect the RNL peer. The application owns lobby policy. `Steam.LocalSteamID` identifies
   the local user. `TRNLSteamNetwork.SteamIDOf(Peer.Address^)` returns zero for IP peers.
-* **Routing.** The composite reserves `fd72:6e6c:7374:6561::/64` for virtual addresses. Keep the
-  IPv6 socket enabled and bind the wildcard address. Use automatic dual stack for a shared ephemeral
-  port, or set a fixed port when opening separate IPv4 and IPv6 sockets. Each virtual port has one
+* **Routing.** The composite reserves `fd72:6e6c:7374:6561::/64` for virtual addresses. Automatic
+  mode shares a single ephemeral port with Steam. If the OS lacks IPv6 or the host explicitly uses
+  IPv4 only, Steam shares the first bound IPv4 port. Native IPv6 destinations still require an IPv6
+  socket. Set a fixed port when opening separate IPv4 and IPv6 sockets. Each virtual port has one
   consumer. The composite delegates DNS and IP candidate gathering to its primary network.
 * **Framing.** Each [Steam message](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages)
   uses destination channel `$524e0000 + port`. Two big-endian bytes give the source port, followed
@@ -516,6 +521,40 @@ fpc -Mdelphi -O2 -Fu../../src -FU. httpsserver.dpr
 In another terminal, `curl --cacert root.pem https://localhost:8443/` verifies the server against
 your CA. For a self-contained run with disposable local certificates, use `bash src/tests/https.sh`
 from the repository root.
+
+## Self-signed server certificates
+
+Run `./httpsserver --self-signed 8443` for a disposable identity. The example prints the public
+certificate and its SHA-256 fingerprint. Save the PEM block as `local.pem` and use
+`curl --cacert local.pem https://localhost:8443/` for this run. A restart generates a new identity.
+
+An application that needs the same identity across restarts can keep both PEM strings.
+
+```pascal
+Credentials:=TRNLTLS13ServerCredentials.CreateSelfSigned('localhost',
+                                                         ['localhost','127.0.0.1','::1'],
+                                                         CertificatePEM,PrivateKeyPEM);
+try
+ writeln(Credentials.FingerprintSHA256);
+ // The listener and all its workers can use Credentials here.
+finally
+ Credentials.Free;
+end;
+```
+
+Both outputs are `TRNLRawByteString`. The application controls storage. Protect the **unencrypted**
+PKCS #8 key from the first write (for example with file mode 0600), keep it out of logs and
+replace the pair together. Reload with `FromFiles` or `FromPEM`. For renewal,
+`Credentials.Covers(['localhost','127.0.0.1','::1'],30*86400)` checks that all names match and
+more than 30 days remain. It does not validate trust. Clients must explicitly trust the identity.
+
+The common name takes 1 to 64 printable ASCII characters. Supply every service identity separately
+in the [subject alternative names](https://www.rfc-editor.org/rfc/rfc9525.html), using ASCII DNS
+names or bare IPv4 and IPv6 literals. The default certificate is a server leaf valid from one hour
+before generation until 730 days afterwards. Only for applications that need a local trust anchor
+like tau, passing `true` as the fifth argument enables certificate signing with
+[CA=true and pathLenConstraint=0](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.9).
+Trusting such a key also gives it authority to sign other leaf certificates.
 
 ## Integrating an HTTP handler
 

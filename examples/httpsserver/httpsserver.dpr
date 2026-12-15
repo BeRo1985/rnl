@@ -132,23 +132,51 @@ begin
  end;
 end;
 
+// The public PEM and fingerprint let a loopback client identify this run. The private key
+// stays in memory and the server retains its own copy of the scalar.
+function LocalCredentials:TRNLTLS13ServerCredentials;
+var Certificate,Key:TRNLRawByteString;
+begin
+ try
+  result:=TRNLTLS13ServerCredentials.CreateSelfSigned('localhost',['localhost','127.0.0.1','::1'],Certificate,Key);
+  try
+   write(Certificate);
+   writeln('SHA-256 ',result.FingerprintSHA256);
+  except
+   result.Free;
+   raise;
+  end;
+ finally
+  if length(Key)>0 then begin
+   FillChar(Key[1],length(Key),#0);
+  end;
+ end;
+end;
+
 // The optional connection count limits a test run. Zero keeps the listener running.
 procedure Run;
 var Instance:TRNLInstance;
     Network:TRNLRealNetwork;
     Credentials:TRNLTLS13ServerCredentials;
-    Port,Count:TRNLInt32;
+    Port,Count,Required:TRNLInt32;
+    SelfSigned:boolean;
 begin
- if (ParamCount<2) or (ParamCount>4) then begin
-  raise ERNL.Create('Usage: httpsserver fullchain.pem key.pem [port [connections]]');
+ SelfSigned:=ParamStr(1)='--self-signed';
+ if SelfSigned then begin
+  Required:=1;
+ end else begin
+  Required:=2;
+ end;
+ if (ParamCount<Required) or (ParamCount>Required+2) then begin
+  raise ERNL.Create('Usage: httpsserver (--self-signed | fullchain.pem key.pem) [port [connections]]');
  end;
  Port:=8443;
  Count:=0;
- if ParamCount>=3 then begin
-  Port:=StrToInt(ParamStr(3));
+ if ParamCount>Required then begin
+  Port:=StrToInt(ParamStr(Required+1));
  end;
- if ParamCount>=4 then begin
-  Count:=StrToInt(ParamStr(4));
+ if ParamCount=Required+2 then begin
+  Count:=StrToInt(ParamStr(Required+2));
  end;
  if (Port<0) or (Port>65535) or (Count<0) then begin
   raise ERNL.Create('Invalid port or connection count');
@@ -159,7 +187,11 @@ begin
  Network:=nil;
  Credentials:=nil;
  try
-  Credentials:=TRNLTLS13ServerCredentials.FromFiles(ParamStr(1),ParamStr(2));
+  if SelfSigned then begin
+   Credentials:=LocalCredentials;
+  end else begin
+   Credentials:=TRNLTLS13ServerCredentials.FromFiles(ParamStr(1),ParamStr(2));
+  end;
   Network:=TRNLRealNetwork.Create(Instance);
   Listen(Network,Instance,Credentials,Port,Count);
  finally

@@ -48,11 +48,11 @@ fetch_snapshot yojimbo mas-bandwidth/yojimbo 5cbbe9497a99e3795dd676e1f64f15a080b
 
 echo 'library,samples,median_us,p95_us,p99_us,p999_us'
 for ((pass=1;pass<=runs;pass++)); do
-    for target in rnl enet litenet gns yojimbo; do
+    for target in rnl enet litenet gns gns-no-flush yojimbo; do
         if [[ $target == litenet ]]; then
             timeout 90 dotnet lite-build/LiteEcho.dll "$samples"
         else
-            timeout 90 "./$target-echo" "$target" "$samples"
+            timeout 90 "./${target%-no-flush}-echo" "$target" "$samples"
         fi
     done
 done
