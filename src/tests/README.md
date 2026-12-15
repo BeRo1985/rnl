@@ -3,6 +3,16 @@
 Self-contained regression tests for RNL. No third-party test framework is used, in line
 with the RNL contribution rules, so these build with plain FreePascal or Delphi.
 
+## CI matrix
+
+**The GitHub Actions workflow is kept locally and is not published on GitHub.**
+
+The local `.github/workflows/ci.yml` defines jobs for the checked Free Pascal suite on
+Linux x86-64 and ARM64, macOS ARM64, Win32 and Win64. A separate Linux job covers the
+public bindings, Steam mock, archived peers and protocol interoperability. The workflow
+specifies hosted runners with read-only repository access for pushes, pull requests and
+manual runs. Delphi is tested separately on a licensed machine.
+
 ## Building and running
 
 ```sh
@@ -97,27 +107,77 @@ It tests both client/server directions with transcript binding off and required.
 
 ```sh
 bash src/tests/compatibility.sh b161e57
+bash src/tests/compatibility.sh 0f5c4f2
 bash src/tests/capi.sh
+bash src/tests/bindings.sh
 ```
+
+The signed negotiation tests also inject offers from future peers. They check the selection
+of each known bit, unknown bits alone, a missing mandatory feature and untagged revisions.
+See the [binding examples](../../examples/bindings/README.md) for a two-account Steam run.
+
+### Snapshot profile
+
+[RNLProfile.dpr](RNLProfile.dpr) measures one-way delivery in milliseconds on a virtual
+network with one server. Each client uploads repeated 400 KiB reliable files at a configured
+limit of 1 Mbit/s and sends a higher-priority 16-byte unreliable ordered snapshot at 60 Hz.
+Datagram feedback is required. The service loop sleeps for 1 ms between iterations.
+The arguments select the number of clients and snapshots per client. On Linux x86-64 run
+
+```sh
+cd src/tests
+mkdir -p units
+fpc -B -Mdelphi -O2 -Fu.. -FUunits RNLProfile.dpr
+./RNLProfile 1 12000
+./RNLProfile 8 1800
+```
+
+Measurements on 2026-12-15 with FPC 3.3.1 on a Ryzen 9 5950X used nearest-rank percentiles
+of all delivered snapshots. The last column counts completed files across all links.
+
+| Clients | Elapsed | Delivered | Missing | P95 | P99 | P99.9 | Files |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 199.987 s | 12,000 | 0 | 7 ms | 8 ms | 8 ms | 53 |
+| 8 | 29.991 s | 14,400 | 0 | 7 ms | 8 ms | 8 ms | 56 |
+
+| Clients | Process CPU | Heap calls | CPU ms per endpoint per second | Calls per endpoint per second | Connected bytes per endpoint | Loaded bytes per endpoint |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.910 s | 571,467 | 7.27 | 1,429 | 51,544 | 525,080 |
+| 8 | 1.827 s | 679,751 | 3.81 | 1,417 | 51,054 | 380,398 |
+
+Each connection has two peer endpoints. The averages divide process totals by twice the
+client count, sharing the cost of the virtual network, host service and measurement loop.
+CPU time comes from the process clock. Heap calls count Pascal GetMem, AllocMem and nonzero
+ReallocMem requests during the traffic loop. The memory columns use the change in live FPC
+heap bytes since just before connecting, when all hosts and the source file already exist.
+These are snapshots after connection and at the end of traffic. In-flight file buffers
+affect the latter. Peak RSS and individual client costs would require separate measurements.
+See the [five-library echo benchmark](../benchmarks/README.md) for IPv4 round trips.
 
 ### Transport validation on 2026-12-15
 
-These are individual runs of the transport suite for RNL `1.00.2026.12.14.23.31.0000`.
-The 11 tests are part of the full runner. The latency columns show the virtual transfer
-scenario above, including the time taken by the local service loop.
+These are individual runs of the 12 transport tests with the forward-compatibility cases
+added after `0f5c4f2`. The latency columns show the short 60-snapshot transfer scenario,
+including the local service loop. The Linux x86-64 and Delphi runs each passed the full
+108-test suite with 2,132 checks. The i386 and emulated ARM64 runs covered the transport
+subset. Both Windows targets also cross-compiled under FPC 3.3.1.
 
 | Target | Compiler | Transport checks | Snapshot P95 | Snapshot P99 |
 | --- | --- | ---: | ---: | ---: |
-| Linux x86-64 | FPC 3.3.1 | 160 passed | 8 ms | 8 ms |
-| Windows 11 Win32 | Delphi 12 | 160 passed | 9 ms | 10 ms |
-| Windows 11 Win64 | Delphi 12 | 160 passed | 9 ms | 10 ms |
-| Linux i386 | FPC 3.3.1 | 160 passed | 8 ms | 9 ms |
-| Linux ARM64 via QEMU | FPC 3.3.1 | 160 passed | 8 ms | 9 ms |
+| Linux x86-64 | FPC 3.2.2 | 182 passed | 8 ms | 9 ms |
+| Linux x86-64 | FPC 3.3.1 | 182 passed | 8 ms | 8 ms |
+| Windows 11 Win32 | Delphi 12 | 182 passed | 9 ms | 11 ms |
+| Windows 11 Win64 | Delphi 12 | 182 passed | 10 ms | 10 ms |
+| Linux i386 | FPC 3.3.1 | 182 passed | 8 ms | 9 ms |
+| Linux ARM64 via QEMU | FPC 3.3.1 | 182 passed | 8 ms | 9 ms |
 | macOS ARM64 | FPC 3.3.1 | Cross-build only | — | — |
 
-The UDP compatibility probe passed all four cases for each of `a34ec29`, `10ecd2b` and
-`b161e57`. The C loopback passed with the Linux x86-64 shared library and the Win32 and
-Win64 Delphi libraries.
+The UDP compatibility probe passed all four cases against both `b161e57` and `0f5c4f2`.
+The earlier transport validation also covered `a34ec29` and `10ecd2b`. Both C loopbacks
+(UDP and simulated Steam) passed with the Linux x86-64 and Win32 and Win64 Delphi libraries.
+One earlier Linux run saw the fourth client time out waiting for a full-server denial.
+The server admitted exactly three clients. The case passed 100 isolated repetitions and
+the subsequent full runs. The cause remains undetermined.
 
 ### Soak test
 
@@ -134,6 +194,22 @@ fpc -B -Mdelphi -O2 -Fu.. -FUunits RNLSoak.dpr
 ./RNLSoak 86400 --accelerated
 ./RNLSoak 86400
 ```
+
+On 2026-12-15, the accelerated Linux x86-64 run completed 5,184,000 updates on each of the
+three channels in 164.55 seconds of wall time. Each of the 24 hourly samples reported
+2,129,552 live FPC heap bytes. The simulated day exercises sequence wraparound. It leaves
+long-term effects of real timers and operating-system sockets unmeasured.
+
+## TURN over TLS
+
+`bash src/tests/turn-tls.sh` starts a private coturn instance on IPv4 loopback with a
+temporary ECDSA certificate. The Linux test requires FPC, a C compiler, OpenSSL, coturn
+with TLS 1.3, and GNU timeout. Set `RNL_TURN_TEST_PORT` to change the default port 34891.
+[RNLTurnTLS.dpr](RNLTurnTLS.dpr) forces short reads and writes plus a temporarily blocked
+write. It checks the source of each relayed UDP datagram, ten echoes of a 317-byte payload,
+ChannelData in both directions and rejection of an incorrect pin.
+The independent C consumer checks allocation, address family selection and pin failure too.
+Test credentials and loopback peer permissions are specific to this temporary server.
 
 ## TLS server tests
 

@@ -31,6 +31,14 @@ const // Public ABI and result codes.
       RNL_C_ERROR=-1;
       RNL_C_OK=0;
       RNL_C_REJECTED=1;
+      // Transport selectors are independent of internal enumeration ordinals.
+      RNL_C_UDP=0;
+      RNL_C_STEAM=1;
+      RNL_C_COMPOSITE=2;
+      RNL_C_TURN_UDP=3;
+      RNL_C_TURN_TCP=4;
+      RNL_C_TURN_DTLS=5;
+      RNL_C_TURN_TLS=6;
 
 type // Caller-owned fixed-width result of a poll.
      TRNLClientEvent=packed record
@@ -40,29 +48,71 @@ type // Caller-owned fixed-width result of a poll.
      // The pointer is borrowed for the duration of a poll.
      PRNLClientEvent=^TRNLClientEvent;
 
+     // Caller-owned host counters with fixed offsets on both architectures.
+     TRNLHostStats=packed record
+      ReceivedBytes,ReceivedPackets,SoftSendFailures,DroppedMessages:TRNLUInt64;
+      Peers,Port,IncomingBPS,OutgoingBPS:TRNLUInt32;
+     end;
+     PRNLHostStats=^TRNLHostStats;
+
+     // A snapshot remains valid when the peer disconnects.
+     TRNLPeerStats=packed record
+      Acknowledged,Lost,SteamID:TRNLUInt64;
+      MTU,MinimumRTT,QueueingDelay,DeliveryRate,IncomingBPS,OutgoingBPS,CongestionRate,Extensions:TRNLUInt32;
+     end;
+     PRNLPeerStats=^TRNLPeerStats;
+
      // One opaque handle owns all transport objects and the last delivered event.
      TRNLClientHost=class
       private
        fInstance:TRNLInstance;
-       fNetwork:TRNLRealNetwork;
+       fNetwork:TRNLNetwork;
+       fUDP:TRNLRealNetwork;
+       fSteam:TRNLSteamNetwork;
+       fComposite:TRNLCompositeNetwork;
+       fRelay:TRNLTURNNetwork;
+       fRelayFamily:TRNLAddressFamily;
        fHost:TRNLHost;
        fEvent:TRNLHostEvent;
        fStarted:boolean;
        function FindPeer(const aID:TRNLUInt32):TRNLPeer;
       public
-       constructor Create(const aChannels:TRNLUInt32);
+       constructor Create(const aChannels,aTransport:TRNLUInt32;const aLibrary:TRNLString;
+                          const aInitialize:boolean);
        destructor Destroy; override;
      end;
 
 // No sockets are bound before the caller finishes configuring the host.
-constructor TRNLClientHost.Create(const aChannels:TRNLUInt32);
+constructor TRNLClientHost.Create(const aChannels,aTransport:TRNLUInt32;const aLibrary:TRNLString;
+                                  const aInitialize:boolean);
 begin
  inherited Create;
  fEvent.Initialize;
  fInstance:=TRNLInstance.Create;
- fNetwork:=TRNLRealNetwork.Create(fInstance);
- fHost:=TRNLHost.Create(fInstance,fNetwork);
- fHost.MaximumCountChannels:=aChannels;
+ if aTransport<>RNL_C_STEAM then begin
+  fUDP:=TRNLRealNetwork.Create(fInstance);
+ end;
+ if aTransport in [RNL_C_STEAM,RNL_C_COMPOSITE] then begin
+  fSteam:=TRNLSteamNetwork.Create(fInstance,aLibrary,aInitialize);
+ end;
+
+ // The host borrows exactly one network. Its owner frees the components in reverse order.
+ case aTransport of
+  RNL_C_STEAM:begin
+   fNetwork:=fSteam;
+  end;
+  RNL_C_COMPOSITE:begin
+   fComposite:=TRNLCompositeNetwork.Create(fInstance,fUDP,fSteam);
+   fNetwork:=fComposite;
+  end;
+  else begin
+   fNetwork:=fUDP;
+  end;
+ end;
+ if aTransport<=RNL_C_COMPOSITE then begin
+  fHost:=TRNLHost.Create(fInstance,fNetwork);
+  fHost.MaximumCountChannels:=aChannels;
+ end;
 end;
 
 // Event references must be released while their host still exists.
@@ -70,7 +120,10 @@ destructor TRNLClientHost.Destroy;
 begin
  fEvent.Free;
  fHost.Free;
- fNetwork.Free;
+ fRelay.Free;
+ fComposite.Free;
+ fSteam.Free;
+ fUDP.Free;
  fInstance.Free;
  inherited Destroy;
 end;
@@ -100,7 +153,94 @@ begin
  result:=nil;
  try
   if (aChannels>0) and (aChannels<=RNL_MAXIMUM_PEER_CHANNELS) then begin
-   result:=TRNLClientHost.Create(aChannels);
+   result:=TRNLClientHost.Create(aChannels,RNL_C_UDP,'',false);
+  end;
+ except
+  result:=nil;
+ end;
+end;
+
+// The original creation function remains a UDP shortcut. The path is optional UTF-8.
+function rnl_host_create_ex(aChannels,aTransport:TRNLUInt32;aLibrary:PAnsiChar;
+                            aInitialize:TRNLUInt32):TRNLClientHost; cdecl;
+var Path:TRNLString;
+begin
+ result:=nil;
+ try
+  if (aChannels>0) and (aChannels<=RNL_MAXIMUM_PEER_CHANNELS) and
+     (aTransport<=RNL_C_COMPOSITE) and (aInitialize<=1) then begin
+   if assigned(aLibrary) then begin
+    Path:=TRNLString(UTF8String(aLibrary));
+   end;
+   result:=TRNLClientHost.Create(aChannels,aTransport,Path,aInitialize<>0);
+  end;
+ except
+  result:=nil;
+ end;
+end;
+
+// Relay credentials are copied at creation. Secure transports require a binary SHA-256 leaf pin.
+function rnl_host_create_turn(aChannels,aTransport:TRNLUInt32;aServer:PAnsiChar;aPort:TRNLUInt32;
+                              aUser,aPassword:PAnsiChar;aPin:TRNLPointer;aPinSize:TRNLUInt32):TRNLClientHost; cdecl;
+var Owner:TRNLClientHost;
+    Address:TRNLAddress;
+    Verify:TRNLDTLSVerification;
+    Name:TRNLRawByteString;
+begin
+ result:=nil;
+ try
+  if (aChannels=0) or (aChannels>RNL_MAXIMUM_PEER_CHANNELS) or (aTransport<RNL_C_TURN_UDP) or
+     (aTransport>RNL_C_TURN_TLS) or (not assigned(aServer)) or (aPort=0) or (aPort>65535) or
+     (not assigned(aUser)) or not assigned(aPassword) then begin
+   exit;
+  end;
+  if aTransport>=RNL_C_TURN_DTLS then begin
+   if (not assigned(aPin)) or (aPinSize<>TRNLDTLSVerification.FingerprintSize) then begin
+    exit;
+   end;
+   Verify.InitializeFingerprints;
+   Verify.AddFingerprint(aPin^);
+  end else if assigned(aPin) or (aPinSize<>0) then begin
+   exit;
+  end;
+
+  // The host binds only in the address family of the selected relay.
+  Owner:=TRNLClientHost.Create(aChannels,aTransport,'',false);
+  try
+   Name:=TRNLRawByteString(aServer);
+   Address:=RNL_ADDRESS_EMPTY;
+   if not Owner.fUDP.AddressSetHost(Address,Name) then begin
+    exit;
+   end;
+   Address.Port:=aPort;
+   Owner.fRelayFamily:=Address.GetAddressFamily;
+   Owner.fRelay:=TRNLTURNNetwork.Create(Owner.fInstance,Owner.fUDP,Address,TRNLRawByteString(aUser),
+                                        TRNLRawByteString(aPassword));
+   Owner.fRelay.RequireRelay:=true;
+   case aTransport of
+    RNL_C_TURN_TCP:begin
+     Owner.fRelay.Transport:=RNL_TURN_TRANSPORT_KIND_TCP;
+    end;
+    RNL_C_TURN_DTLS:begin
+     Owner.fRelay.Transport:=RNL_TURN_TRANSPORT_KIND_DTLS;
+     Owner.fRelay.DTLSServerName:=Name;
+     Owner.fRelay.DTLSVerification:=Verify;
+    end;
+    RNL_C_TURN_TLS:begin
+     Owner.fRelay.Transport:=RNL_TURN_TRANSPORT_KIND_TLS;
+     Owner.fRelay.TLSServerName:=Name;
+     Owner.fRelay.TLSVerification:=Verify;
+    end;
+   end;
+
+   // The public handle is returned only after all borrowed resources have owners.
+   Owner.fNetwork:=Owner.fRelay;
+   Owner.fHost:=TRNLHost.Create(Owner.fInstance,Owner.fNetwork);
+   Owner.fHost.MaximumCountChannels:=aChannels;
+   result:=Owner;
+   Owner:=nil;
+  finally
+   Owner.Free;
   end;
  except
   result:=nil;
@@ -175,6 +315,29 @@ begin
    end;
   end;
 
+  // Virtual identities occupy the IPv6 slot. A TURN allocation belongs to one family.
+  if assigned(aHost.fSteam) then begin
+   if aFamily=4 then begin
+    exit;
+   end;
+   if aFamily=0 then begin
+    Mode:=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_AUTOMATIC;
+   end;
+  end;
+  if assigned(aHost.fRelay) then begin
+   if aHost.fRelayFamily=RNL_IPV4 then begin
+    if aFamily=6 then begin
+     exit;
+    end;
+    Mode:=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY;
+   end else begin
+    if aFamily=4 then begin
+     exit;
+    end;
+    Mode:=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV6_ONLY;
+   end;
+  end;
+
   // The host owns the sockets until destruction.
   aHost.fHost.Address.Host:=RNL_HOST_ANY;
   aHost.fHost.Address.Port:=TRNLUInt16(aPort);
@@ -197,6 +360,69 @@ begin
      aHost.fNetwork.AddressSetHost(Address,TRNLRawByteString(aName)) then begin
    Address.Port:=TRNLUInt16(aPort);
    Peer:=aHost.fHost.Connect(Address,aHost.fHost.MaximumCountChannels);
+   if assigned(Peer) then begin
+    result:=Peer.LocalPeerID;
+   end;
+  end;
+ except
+  result:=RNL_C_ERROR;
+ end;
+end;
+
+// The caller drives callbacks only for a client initialized by this handle.
+function rnl_steam_callbacks(aHost:TRNLClientHost):TRNLInt32; cdecl;
+begin
+ result:=RNL_C_ERROR;
+ try
+  if assigned(aHost) and assigned(aHost.fSteam) then begin
+   aHost.fSteam.RunCallbacks;
+   result:=RNL_C_OK;
+  end;
+ except
+  result:=RNL_C_ERROR;
+ end;
+end;
+
+// Zero identifies a host without a Steam client.
+function rnl_steam_id(aHost:TRNLClientHost):TRNLUInt64; cdecl;
+begin
+ result:=0;
+ try
+  if assigned(aHost) and assigned(aHost.fSteam) then begin
+   result:=aHost.fSteam.LocalSteamID;
+  end;
+ except
+  result:=0;
+ end;
+end;
+
+// Both directions share the lobby's admission decision.
+function rnl_steam_allow(aHost:TRNLClientHost;aID:TRNLUInt64;aAllow:TRNLUInt32):TRNLInt32; cdecl;
+begin
+ result:=RNL_C_ERROR;
+ try
+  if assigned(aHost) and assigned(aHost.fSteam) and (aID<>0) and (aAllow<=1) then begin
+   if aAllow<>0 then begin
+    aHost.fSteam.AllowPeer(aID);
+   end else begin
+    aHost.fSteam.RemovePeer(aID);
+   end;
+   result:=RNL_C_OK;
+  end;
+ except
+  result:=RNL_C_ERROR;
+ end;
+end;
+
+// A virtual destination never passes through DNS.
+function rnl_connect_steam(aHost:TRNLClientHost;aID:TRNLUInt64;aPort:TRNLUInt32):TRNLInt32; cdecl;
+var Peer:TRNLPeer;
+begin
+ result:=RNL_C_ERROR;
+ try
+  if assigned(aHost) and aHost.fStarted and assigned(aHost.fSteam) and (aID<>0) and
+     (aPort>0) and (aPort<=65535) then begin
+   Peer:=aHost.fHost.Connect(TRNLSteamNetwork.AddressFor(aID,aPort),aHost.fHost.MaximumCountChannels);
    if assigned(Peer) then begin
     result:=Peer.LocalPeerID;
    end;
@@ -287,6 +513,65 @@ begin
  end;
 end;
 
+// The explicit capacity prevents a newer library from overrunning an older caller's record.
+function rnl_host_stats(aHost:TRNLClientHost;aStats:PRNLHostStats;aCapacity:TRNLUInt32):TRNLInt32; cdecl;
+var Host:TRNLHost;
+begin
+ result:=RNL_C_ERROR;
+ try
+  if assigned(aHost) and aHost.fStarted and assigned(aStats) and (aCapacity>=SizeOf(TRNLHostStats)) then begin
+   Host:=aHost.fHost;
+   aStats^.ReceivedBytes:=Host.TotalReceivedData;
+   aStats^.ReceivedPackets:=Host.TotalReceivedPackets;
+   aStats^.SoftSendFailures:=Host.TotalSoftSendFailures;
+   aStats^.DroppedMessages:=Host.TotalDroppedOutgoingMessages;
+   aStats^.Peers:=Host.CountPeers;
+   aStats^.Port:=Host.Address^.Port;
+   aStats^.IncomingBPS:=Host.IncomingBandwidthRate;
+   aStats^.OutgoingBPS:=Host.OutgoingBandwidthRate;
+   result:=RNL_C_OK;
+  end;
+ except
+  result:=RNL_C_ERROR;
+ end;
+end;
+
+// The local ID is resolved on each call so no borrowed peer escapes the host.
+function rnl_peer_stats(aHost:TRNLClientHost;aPeer:TRNLUInt32;aStats:PRNLPeerStats;
+                        aCapacity:TRNLUInt32):TRNLInt32; cdecl;
+var Peer:TRNLPeer;
+begin
+ result:=RNL_C_ERROR;
+ try
+  if (not assigned(aHost)) or (not assigned(aStats)) or (aCapacity<SizeOf(TRNLPeerStats)) then begin
+   exit;
+  end;
+  Peer:=aHost.FindPeer(aPeer);
+  if not assigned(Peer) then begin
+   exit;
+  end;
+
+  // Only a Steam-enabled network can attest to an identity in the virtual address range.
+  aStats^.SteamID:=0;
+  if assigned(aHost.fSteam) then begin
+   aStats^.SteamID:=TRNLSteamNetwork.SteamIDOf(Peer.Address^);
+  end;
+  aStats^.Acknowledged:=Peer.AcknowledgedDatagrams;
+  aStats^.Lost:=Peer.LostDatagrams;
+  aStats^.MTU:=Peer.MTU;
+  aStats^.MinimumRTT:=Peer.MinimumRoundTripTime;
+  aStats^.QueueingDelay:=Peer.QueueingDelay;
+  aStats^.DeliveryRate:=Peer.DeliveryRate;
+  aStats^.IncomingBPS:=Peer.IncomingBandwidthRate;
+  aStats^.OutgoingBPS:=Peer.OutgoingBandwidthRate;
+  aStats^.CongestionRate:=Peer.CongestionControlRate;
+  aStats^.Extensions:=ord(Peer.DatagramAcks) or (ord(Peer.ReliableSequenced) shl 1);
+  result:=RNL_C_OK;
+ except
+  result:=RNL_C_ERROR;
+ end;
+end;
+
 // Every channel operation validates the host-local ID and negotiated channel range.
 function FindChannel(const aHost:TRNLClientHost;const aPeer,aChannel:TRNLUInt32):TRNLPeerChannel;
 var Peer:TRNLPeer;
@@ -362,6 +647,14 @@ end;
 
 exports rnl_abi_version,
         rnl_host_create,
+        rnl_host_create_ex,
+        rnl_host_create_turn,
+        rnl_host_stats,
+        rnl_peer_stats,
+        rnl_steam_callbacks,
+        rnl_steam_id,
+        rnl_steam_allow,
+        rnl_connect_steam,
         rnl_host_destroy,
         rnl_host_channel,
         rnl_host_modes,

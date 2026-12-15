@@ -71,6 +71,8 @@ __recovery/
 
 # RNL test runner build artifacts
 /src/capi/build/
+/src/tests/RNLProfile
+/src/tests/RNLTurnTLS
 /src/tests/RNLSoak
 /src/tests/RNLCompatibility
 /src/tests/RNLTests

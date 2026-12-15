@@ -558,6 +558,8 @@ const RNL_PROTOCOL_VERSION_MAJOR=1;
 
       // Earlier builds ignore the patch word and reply with zero. Only a tagged offer is a capability set.
       RNL_PROTOCOL_EXTENSION_TAG=$e500;
+      // The upper byte identifies an offer. The lower byte can grow independently of this build.
+      RNL_PROTOCOL_EXTENSION_TAG_MASK=$ff00;
       RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK=1;
       RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED=2;
       RNL_PROTOCOL_EXTENSION_MASK=RNL_PROTOCOL_EXTENSION_DATAGRAM_ACK or RNL_PROTOCOL_EXTENSION_RELIABLE_SEQUENCED;
@@ -9239,7 +9241,9 @@ type PRNLVersion=^TRNLVersion;
        // The same datagrams as UDP, through a DTLS record layer. A datagram stays a datagram, so
        // none of the stream reassembly or the four byte padding of the TCP path applies - what is
        // added is a handshake at bind time and one layer of protection on every frame after it.
-       RNL_TURN_TRANSPORT_KIND_DTLS
+       RNL_TURN_TRANSPORT_KIND_DTLS,
+       // Encrypted stream framing uses the same ChannelData padding as plain TCP.
+       RNL_TURN_TRANSPORT_KIND_TLS
       );
 
      // Which version of DTLS to speak to the relay. The automatic order is 1.2 first and 1.3
@@ -9330,6 +9334,8 @@ type PRNLVersion=^TRNLVersion;
        // The stream to the relay, when the transport is TCP. Null otherwise, and everything then goes
        // out over fSocket as datagrams exactly as before.
        fControlSocket:TRNLSocket;
+       // The control socket carries TLS records only after the handshake succeeds.
+       fTLS:TRNLTLS13Client;
        // What has arrived over that stream and does not add up to a whole frame yet
        fStreamBuffer:array[0..RNL_TURN_STREAM_BUFFER_SIZE-1] of TRNLUInt8;
        fStreamBufferSize:TRNLSizeInt;
@@ -9366,6 +9372,9 @@ type PRNLVersion=^TRNLVersion;
                               const aLifetime:TRNLUInt32);
        procedure SignRequest(var aMessage:TRNLSTUNMessage);
        function UsesStream:boolean;
+       function OpenTLS:boolean;
+       function FlushTLS:boolean;
+       function ReadTLS(out aData;const aCapacity:TRNLSizeInt):TRNLSizeInt;
        function UsesDTLS:boolean;
        // Everything the client wants to put on the wire, moved to the socket. Called after every
        // send and after every datagram fed in, because a DTLS client answers records of its own -
@@ -9457,9 +9466,13 @@ type PRNLVersion=^TRNLVersion;
        fUsername:TRNLRawByteString;
        fPassword:TRNLRawByteString;
        fTransport:TRNLTURNTransportKind;
+       fRequireRelay:boolean;
        fDTLSVersion:TRNLTURNDTLSVersion;
        fDTLSVerification:TRNLDTLSVerification;
        fDTLSServerName:TRNLRawByteString;
+       fTLSVerification:TRNLDTLSVerification;
+       fTLSServerName:TRNLRawByteString;
+       fTLSTimeout:TRNLInt64;
        fPreferSHA256:boolean;
        fRequestedAddressFamily:TRNLTURNAddressFamilyPolicy;
        fUseChannels:boolean;
@@ -9472,6 +9485,7 @@ type PRNLVersion=^TRNLVersion;
        fTotalAllocations:TRNLUInt64;
        fTotalFailedAllocations:TRNLUInt64;
        fTotalFailedDTLSHandshakes:TRNLUInt64;
+       fTotalFailedTLSHandshakes:TRNLUInt64;
        fLastFailedAllocationErrorCode:TRNLUInt32;
        fTotalRefreshes:TRNLUInt64;
        fTotalCreatedPermissions:TRNLUInt64;
@@ -9504,6 +9518,7 @@ type PRNLVersion=^TRNLVersion;
        // Public rather than published because it is a record, and the published table only carries
        // what the runtime can describe.
        property DTLSVerification:TRNLDTLSVerification read fDTLSVerification write fDTLSVerification;
+       property TLSVerification:TRNLDTLSVerification read fTLSVerification write fTLSVerification;
        // The allocation belonging to that socket, or nil if there is none. Read only: everything on it
        // that changes state is private.
        function AllocationOf(const aSocket:TRNLSocket):TRNLTURNAllocation;
@@ -9537,12 +9552,18 @@ type PRNLVersion=^TRNLVersion;
        // the allocation is made. UDP by default, because that is what a relay is normally reached
        // over; TCP for the network which lets no UDP out at all.
        property Transport:TRNLTURNTransportKind read fTransport write fTransport;
+       // An unsuccessful allocation fails the bind. TLS always requires a successful allocation.
+       property RequireRelay:boolean read fRequireRelay write fRequireRelay;
        // Only consulted when the transport is DTLS. Has to be set before the host binds, like the
        // transport itself.
        property DTLSVersion:TRNLTURNDTLSVersion read fDTLSVersion write fDTLSVersion;
        // What goes out in the server_name extension. Empty leaves the extension out altogether,
        // which is what a relay reached by address rather than by name wants.
        property DTLSServerName:TRNLRawByteString read fDTLSServerName write fDTLSServerName;
+       // TLS has independent trust settings and an upper bound on connection setup.
+       property TLSServerName:TRNLRawByteString read fTLSServerName write fTLSServerName;
+       property TLSTimeout:TRNLInt64 read fTLSTimeout write fTLSTimeout;
+       property TotalFailedTLSHandshakes:TRNLUInt64 read fTotalFailedTLSHandshakes;
        // Ask for MESSAGE-INTEGRITY-SHA256 where the server offers a choice. Off by default, because
        // the older method is what every deployed relay understands.
        property PreferSHA256:boolean read fPreferSHA256 write fPreferSHA256;
@@ -44362,6 +44383,11 @@ end;
 
 destructor TRNLTURNAllocation.Destroy;
 begin
+ if assigned(fTLS) then begin
+  fTLS.Close;
+  FlushTLS;
+  FreeAndNil(fTLS);
+ end;
  FreeAndNil(fDTLS12);
  FreeAndNil(fDTLS13);
  if fControlSocket<>RNL_SOCKET_NULL then begin
@@ -44509,6 +44535,89 @@ begin
 
  SignRequest(aMessage);
 
+end;
+
+// The existing stream driver provides a nonblocking connect and a deadline for all TLS flights.
+// Only a verified connection transfers ownership of its socket and record state to the allocation.
+function TRNLTURNAllocation.OpenTLS:boolean;
+var Stream:TRNLHTTPConnection;
+    Deadline:TRNLTime;
+    Remaining:TRNLInt64;
+begin
+ result:=false;
+ if (fTURNNetwork.fTLSTimeout<=0) or (fFamily<>fServerAddress.GetAddressFamily) then begin
+  exit;
+ end;
+ Deadline:=Now_+fTURNNetwork.fTLSTimeout;
+ Stream:=TRNLHTTPConnection.Create(fTURNNetwork.fNetwork,fTURNNetwork.fInstance);
+ try
+  if not Stream.Open(fServerAddress,fTURNNetwork.fTLSTimeout) then begin
+   exit;
+  end;
+
+  // RFC 7443 identifies TURN as stun.turn. A dedicated relay may omit ALPN.
+  Stream.fTLS:=TRNLTLS13Client.Create(fTURNNetwork.fRandomGenerator,fTURNNetwork.fTLSServerName,
+                                      fTURNNetwork.fTLSVerification,'stun.turn');
+  Remaining:=TRNLTime.RelativeDifference(Deadline,Now_);
+  if (Remaining<=0) or not Stream.Handshake(Remaining) then begin
+   exit;
+  end;
+  fTLS:=TRNLTLS13Client(Stream.fTLS);
+  fControlSocket:=Stream.fSocket;
+  Stream.fTLS:=nil;
+  Stream.fSocket:=RNL_SOCKET_NULL;
+  result:=true;
+ finally
+  Stream.Free;
+ end;
+end;
+
+// Only bytes actually accepted by TCP leave the encrypted queue. A short write keeps its
+// record boundary and sequence number intact until the next service call.
+function TRNLTURNAllocation.FlushTLS:boolean;
+var Sent:TRNLSizeInt;
+begin
+ result:=true;
+ while fTLS.OutgoingSize>0 do begin
+  Sent:=fTURNNetwork.fNetwork.SendStream(fControlSocket,fTLS.fOutgoing[fTLS.fOutgoingHead],fTLS.OutgoingSize);
+  if Sent<=0 then begin
+   result:=Sent=0;
+   exit;
+  end;
+  inc(fTLS.fOutgoingHead,Sent);
+ end;
+ fTLS.fOutgoingHead:=0;
+ fTLS.fOutgoingSize:=0;
+end;
+
+// Only authenticated plaintext reaches the TURN stream parser. Reads also service key updates.
+function TRNLTURNAllocation.ReadTLS(out aData;const aCapacity:TRNLSizeInt):TRNLSizeInt;
+type // One read may contain a partial record or several complete frames.
+     TBuffer=array[0..RNL_TURN_STREAM_BUFFER_SIZE-1] of TRNLUInt8;
+var Buffer:TBuffer;
+    Received:TRNLSizeInt;
+begin
+ repeat
+  result:=-1;
+  if not FlushTLS then begin
+   exit;
+  end;
+  if fTLS.ApplicationDataSize>0 then begin
+   result:=fTLS.PopApplicationData(aData,aCapacity);
+   exit;
+  end;
+  if fTLS.Phase<>TRNLTLS13Phase.Established then begin
+   exit;
+  end;
+
+  // An incomplete TLS record remains in the record layer until more bytes arrive.
+  Received:=fTURNNetwork.fNetwork.ReceiveStream(fControlSocket,Buffer,SizeOf(Buffer));
+  if Received<=0 then begin
+   result:=Received;
+   exit;
+  end;
+  fTLS.ProcessIncoming(Buffer,Received);
+ until false;
 end;
 
 function TRNLTURNAllocation.UsesStream:boolean;
@@ -44676,9 +44785,21 @@ begin
 end;
 
 function TRNLTURNAllocation.SendFrame(const aData;const aDataSize:TRNLSizeInt):boolean;
+type // Up to three bytes of alignment padding follow a ChannelData frame.
+     TPadding=array[0..SizeOf(TRNLUInt32)-1] of TRNLUInt8;
 var Padded:TRNLSizeInt;
-    Buffer:array[0..3] of TRNLUInt8;
+    Buffer:TPadding;
 begin
+ if assigned(fTLS) then begin
+  // The frame and its padding enter the same encrypted byte stream. A stalled relay has
+  // a bounded backlog even if the application keeps sending.
+  Padded:=(4-(aDataSize and 3)) and 3;
+  FillChar(Buffer,SizeOf(TPadding),#0);
+  result:=FlushTLS and (fTLS.OutgoingSize<=RNL_TURN_STREAM_BUFFER_SIZE*8) and
+          fTLS.Send(aData,aDataSize) and ((Padded=0) or fTLS.Send(Buffer,Padded)) and FlushTLS;
+  exit;
+ end;
+
  if UsesDTLS then begin
   // A datagram stays a datagram; it only goes through the record layer on the way out
   if assigned(fDTLS12) then begin
@@ -44715,9 +44836,12 @@ begin
   exit;
  end;
  while fStreamBufferSize<TRNLSizeInt(SizeOf(fStreamBuffer)) do begin
-  Received:=fTURNNetwork.fNetwork.ReceiveStream(fControlSocket,
-                                                fStreamBuffer[fStreamBufferSize],
-                                                TRNLSizeInt(SizeOf(fStreamBuffer))-fStreamBufferSize);
+  if assigned(fTLS) then begin
+   Received:=ReadTLS(fStreamBuffer[fStreamBufferSize],SizeOf(fStreamBuffer)-fStreamBufferSize);
+  end else begin
+   Received:=fTURNNetwork.fNetwork.ReceiveStream(fControlSocket,fStreamBuffer[fStreamBufferSize],
+                                                 SizeOf(fStreamBuffer)-fStreamBufferSize);
+  end;
   if Received>0 then begin
    inc(fStreamBufferSize,Received);
   end else if Received=0 then begin
@@ -44929,6 +45053,10 @@ begin
   repeat
 
    WaitConditions:=[RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE];
+   // A short write may leave the end of the Allocate request in the TLS queue.
+   if assigned(fTLS) and (fTLS.OutgoingSize>0) then begin
+    Include(WaitConditions,RNL_SOCKET_WAIT_CONDITION_IO_SEND);
+   end;
    if not fTURNNetwork.fNetwork.SocketWait(Sockets,
                                            WaitConditions,
                                            Max(0,TRNLTime.RelativeDifference(Deadline,Now_)),
@@ -44936,6 +45064,9 @@ begin
     break;
    end;
 
+   if assigned(fTLS) and (RNL_SOCKET_WAIT_CONDITION_IO_SEND in WaitConditions) and not FlushTLS then begin
+    exit;
+   end;
    if RNL_SOCKET_WAIT_CONDITION_IO_RECEIVE in WaitConditions then begin
     if UsesStream then begin
      // Over a stream the answer arrives as a frame, possibly in pieces and possibly next to another
@@ -45419,6 +45550,8 @@ begin
  fUsername:=aUsername;
  fPassword:=aPassword;
  fTransport:=RNL_TURN_TRANSPORT_KIND_UDP;
+ fTLSTimeout:=10000;
+ fTLSVerification.Mode:=RNL_DTLS_VERIFICATION_CHAIN;
  fDTLSVersion:=RNL_TURN_DTLS_VERSION_AUTOMATIC;
  fDTLSServerName:='';
  // Chain mode with nothing trusted, which refuses every relay until the application says how it
@@ -45535,6 +45668,22 @@ begin
 
   Allocation:=TRNLTURNAllocation.Create(self,aSocket,aFamily);
 
+  // TLS is an explicit relay requirement. A failed handshake never exposes a direct socket.
+  if fTransport=RNL_TURN_TRANSPORT_KIND_TLS then begin
+   try
+    result:=Allocation.OpenTLS;
+   except
+    Allocation.Free;
+    raise;
+   end;
+   if not result then begin
+    Allocation.Free;
+    inc(fTotalFailedTLSHandshakes);
+    inc(fTotalFailedAllocations);
+    exit;
+   end;
+  end;
+
   // With a TCP transport the relay is reached over a stream of its own, next to the datagram socket
   // the host is bound to. Both stay: the stream carries everything relayed, the datagram socket
   // whatever finds a direct path to a peer.
@@ -45549,7 +45698,8 @@ begin
     end;
    end;
    if Allocation.fControlSocket=RNL_SOCKET_NULL then begin
-    // No stream, no relay. The socket the host asked for is bound and usable either way.
+    // The direct socket is usable only when the caller allows a fallback.
+    result:=not fRequireRelay;
     FreeAndNil(Allocation);
     inc(fTotalFailedAllocations);
     exit;
@@ -45564,6 +45714,7 @@ begin
    FreeAndNil(Allocation);
    inc(fTotalFailedAllocations);
    inc(fTotalFailedDTLSHandshakes);
+   result:=not fRequireRelay;
    exit;
   end;
 
@@ -45573,9 +45724,9 @@ begin
    fAllocations[Count]:=Allocation;
    inc(fTotalAllocations);
   end else begin
-   // Binding itself worked, so the socket is usable; it simply has no relay in front of it and
-   // everything through it goes out directly
+   // Direct fallback remains available to applications that selected it.
    fLastFailedAllocationErrorCode:=Allocation.LastErrorCode;
+   result:=(fTransport<>RNL_TURN_TRANSPORT_KIND_TLS) and not fRequireRelay;
    FreeAndNil(Allocation);
    inc(fTotalFailedAllocations);
   end;
@@ -45621,6 +45772,11 @@ begin
     (not assigned(Allocation)) or
     (not Allocation.Established) or
     aAddress^.Equals(fServerAddress) then begin
+  // Required relays have no direct send path. TLS control messages use SendFrame exclusively.
+  if fRequireRelay or (fTransport=RNL_TURN_TRANSPORT_KIND_TLS) then begin
+   result:=-1;
+   exit;
+  end;
   inc(fTotalPassedThrough);
   result:=fNetwork.Send(aSocket,aAddress,aData,aDataLength,aFamily);
   exit;
@@ -45747,6 +45903,11 @@ begin
     exit;
    end;
    FromServer:=ReceivedAddress.Equals(Allocation.ServerAddress);
+   // A UDP datagram cannot represent a frame from the authenticated stream.
+   if FromServer and assigned(Allocation.fTLS) then begin
+    inc(fTotalDroppedFromServer);
+    continue;
+   end;
    // A datagram from the relay over a DTLS transport is a record. What comes out of it may be
    // nothing at all - an acknowledgement, a retransmission, an alert - and then there is simply
    // nothing to hand on and the loop goes round for the next datagram.
@@ -56899,7 +57060,7 @@ begin
 
  // Untagged patch numbers remain ordinary revisions. Only mutually offered extensions can be used.
  fReceivedExtensions:=0;
- if (fReceivedProtocolVersion and $fffc)=RNL_PROTOCOL_EXTENSION_TAG then begin
+ if (fReceivedProtocolVersion and RNL_PROTOCOL_EXTENSION_TAG_MASK)=RNL_PROTOCOL_EXTENSION_TAG then begin
   fReceivedExtensions:=TRNLUInt8(fReceivedProtocolVersion and RNL_PROTOCOL_EXTENSION_MASK) and OfferedExtensions;
  end;
  if ((fDatagramAckMode=TRNLProtocolExtensionMode.Required) and

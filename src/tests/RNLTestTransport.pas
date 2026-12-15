@@ -132,6 +132,66 @@ begin
  end;
 end;
 
+// A future request may advertise additional capabilities. Only the common selection is bound
+// into the challenge and signed transcript, including when a known bit is mandatory.
+procedure TestFutureOffers(const aInstance:TRNLInstance;const aNetwork:TRNLNetwork);
+var Faults:TRNLNetworkFaultInjector;
+    Header:TRNLProtocolHandshakePacketHeader;
+    Offset:TRNLSizeUInt;
+
+ // Only the offer is changed. The real responder constructs every subsequent packet.
+ procedure Exercise(const aPatch,aExpected:TRNLUInt16;const aRequireACK,aConnect:boolean);
+ var Pair:TRNLTestHostPair;
+     Patch:TRNLUInt16;
+ begin
+  Patch:=TRNLEndianness.HostToLittleEndian16(aPatch);
+  Faults.RewriteOutgoingHandshakeField(ord(RNL_PROTOCOL_HANDSHAKE_PACKET_TYPE_CONNECTION_REQUEST),
+                                       Offset,Patch,SizeOf(Patch));
+  Pair:=TRNLTestHostPair.Create(aInstance,Faults);
+  try
+   Pair.Client.TranscriptBindingMode:=RNL_PROTOCOL_TRANSCRIPT_BINDING_REQUIRED;
+   Pair.Server.TranscriptBindingMode:=RNL_PROTOCOL_TRANSCRIPT_BINDING_REQUIRED;
+   Pair.Client.DatagramAckMode:=TRNLProtocolExtensionMode.Allowed;
+   Pair.Server.DatagramAckMode:=TRNLProtocolExtensionMode.Allowed;
+   Pair.Client.ReliableSequencedMode:=TRNLProtocolExtensionMode.Allowed;
+   Pair.Server.ReliableSequencedMode:=TRNLProtocolExtensionMode.Allowed;
+   if aRequireACK then begin
+    Pair.Server.DatagramAckMode:=TRNLProtocolExtensionMode.Required;
+   end;
+
+   // A missing mandatory bit must reject even if all the unknown bits are set.
+   if not aConnect then begin
+    Check(not Pair.Connect(250),'unknown bits cannot satisfy a required feature');
+   end else if Check(Pair.Connect(1500),'the selected capabilities authenticate') then begin
+    Check((Pair.ClientPeer.DatagramAcks=((aExpected and 1)<>0)) and
+          (Pair.ServerPeer.DatagramAcks=Pair.ClientPeer.DatagramAcks),'common datagram capability');
+    Check((Pair.ClientPeer.ReliableSequenced=((aExpected and 2)<>0)) and
+          (Pair.ServerPeer.ReliableSequenced=Pair.ClientPeer.ReliableSequenced),'common sequenced capability');
+   end;
+  finally
+   Pair.Free;
+  end;
+ end;
+
+begin
+ TestBegin('forward compatibility of tagged extension offers');
+ Faults:=TRNLNetworkFaultInjector.Create(aInstance,aNetwork);
+ try
+  Offset:=TRNLPtrUInt(@Header.ProtocolVersion)-TRNLPtrUInt(@Header);
+  Exercise($e504,0,false,true);
+  Exercise($e505,1,true,true);
+  Exercise($e506,2,false,true);
+  Exercise($e507,3,true,true);
+  Exercise($e5ff,3,true,true);
+  Exercise($e5fe,0,true,false);
+  Exercise($e603,0,false,true);
+  Exercise($0003,0,false,true);
+ finally
+  Faults.Free;
+  TestEnd;
+ end;
+end;
+
 // Missing unreliable data contributes to loss but is never retransmitted. A newer reliable
 // generation replaces an incomplete predecessor and itself survives a lost fragment.
 procedure TestTransportFeedback(const aInstance:TRNLInstance;const aNetwork:TRNLNetwork);
@@ -642,6 +702,7 @@ begin
   Network:=TRNLVirtualNetwork.Create(Instance);
   try
    TestNegotiation(Instance,Network);
+   TestFutureOffers(Instance,Network);
    TestTransportFeedback(Instance,Network);
    TestReorderedDatagram(Instance,Network);
    TestChannelLimits(Instance,Network);

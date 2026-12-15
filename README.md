@@ -47,7 +47,10 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
        - Replacement of pending state updates and per-channel expiration of unreliable messages
    - Optional datagram acknowledgments for mixed and unreliable traffic
    - [Bit packing and delta serialization](#application-payloads) in a separate Pascal unit
-   - [Versioned C API](src/capi/README.md) for hosts, events and channels
+   - [Versioned C API](src/capi/README.md) for transports, hosts, events, channels and traffic statistics
+       - [C#, Rust and Python examples](examples/bindings/README.md) with a binary echo and a Steam test
+   - [Loopback benchmarks](src/benchmarks/README.md) and [snapshot latency and memory measurements](src/tests/README.md#snapshot-profile)
+   - [CI matrix](src/tests/README.md#ci-matrix) for Linux, macOS and Windows. The workflow is kept locally and is not published on GitHub.
    - Reliability
    - Fragmentation and reassembly
    - Aggregation
@@ -162,9 +165,7 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          back into circulation after the delay RFC 8656 requires
        - IPv6 allocations through REQUESTED-ADDRESS-FAMILY, asked for only where it is needed, since
          the attribute is comprehension required and a relay which does not know it would refuse
-       - UDP, TCP or DTLS as the transport to the relay. TCP is there for the network which lets no
-         UDP out at all, which is exactly the case a relay exists for; DTLS for the one which lets
-         datagrams out but wants to read them on the way, and for the relay one does not run oneself
+       - UDP, TCP, DTLS or [TLS 1.3 over TCP](#turn-over-tls) between the client and the relay
    - [DTLS 1.2 and 1.3 server over UDP](#serving-dtls) in Pascal
        - A stateless cookie check binds the ClientHello to its source address and port before
          the listener allocates a connection, performs key exchange or sends a certificate
@@ -267,14 +268,35 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
      dispatched rotates as well, since a share nobody can reach is not a share
    - And a lot of more stuff  . . .
 
-# Planned features (a.k.a Todo) in random order of priorities
+# TURN over TLS
 
-   - TLS over TCP as a fourth transport to the TURN relay. DTLS covers the network which reads what
-     leaves it but still passes datagrams; TLS over a stream would cover the one which passes
-     nothing but a stream on port 443. The TLS 1.3 client exists now and the TURN client already
-     speaks TCP, so what is missing is putting the one under the other the way DTLS is put under
-     it. With 1.3 only, a relay which offers nothing newer than TLS 1.2 stays out of reach
-   - TODO
+Set the relay address and its TLS listening port explicitly. The stream carries TURN control
+messages, indications and padded ChannelData frames. The relay still forwards UDP to the peer.
+RNL offers the [RFC 7443](https://www.rfc-editor.org/rfc/rfc7443.html) ALPN value `stun.turn`.
+The relay must support TLS 1.3.
+
+This example uses an IPv4 relay. `Verification` is a `TRNLDTLSVerification`, shared by the TLS
+and DTLS APIs. `Pin` holds the 32-byte SHA-256 digest of the expected leaf certificate in DER
+form, obtained from the relay operator.
+
+```pascal
+Verification.InitializeFingerprints;
+Verification.AddFingerprint(Pin);
+Relay:=TRNLTURNNetwork.Create(Instance,UDP,RelayAddress,UserName,Password);
+Relay.Transport:=RNL_TURN_TRANSPORT_KIND_TLS;
+Relay.TLSServerName:='relay.example.org';
+Relay.TLSVerification:=Verification;
+Host:=TRNLHost.Create(Instance,Relay);
+Host.Start(RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY);
+```
+
+For chain validation use `Verification.InitializeChain(HostName,TrustStore,UnixTime)` with
+the expected DNS name, trusted roots and current Unix time. Keep that store alive for the
+connection. SNI alone supplies no trust. Configure the relay before starting the host and
+free the host before the relay, then its underlying network. `TLSTimeout` defaults to 10,000 ms
+for TCP connection setup and the TLS handshake together. A failed handshake or allocation
+fails the TLS bind. Set `RequireRelay` to opt into mandatory allocation with UDP, TCP or DTLS.
+See the [coturn test](src/tests/README.md#turn-over-tls) for a complete example.
 
 # Transport options
 
@@ -296,8 +318,10 @@ Host.ChannelTypes[2]:=RNL_PEER_RELIABLE_ORDERED_CHANNEL;
 Host.CongestionControl:=true;
 ```
 
-The request advertises capabilities in a tagged protocol patch word. The responder selects the
-common subset. Earlier builds ignore the patch word and reply with zero. The selected bits enter
+The request advertises capabilities in the protocol patch word. The high byte `$E5` identifies
+an offer. The responder intersects the low byte with its own supported and enabled bits, so
+`$E507` selects at most `$E503` today. Other high bytes remain ordinary revisions. Builds from
+before the extensions ignore the patch word and reply with zero. The selected bits enter
 the challenge calculation and, when enabled, the signed transcript. `TranscriptBindingMode`
 remains independent. After connection, check `Peer.DatagramAcks` and `Peer.ReliableSequenced`.
 

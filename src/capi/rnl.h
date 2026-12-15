@@ -24,6 +24,18 @@ typedef struct rnl_event {
 } rnl_event;
 
 enum rnl_result { RNL_ERROR = -1, RNL_OK = 0, RNL_REJECTED = 1 };
+enum rnl_transport {
+    RNL_UDP, RNL_STEAM, RNL_COMPOSITE, RNL_TURN_UDP, RNL_TURN_TCP, RNL_TURN_DTLS, RNL_TURN_TLS
+};
+typedef struct rnl_host_snapshot {
+    uint64_t received_bytes, received_packets, soft_send_failures, dropped_messages;
+    uint32_t peers, port, incoming_bps, outgoing_bps;
+} rnl_host_snapshot;
+typedef struct rnl_peer_snapshot {
+    uint64_t acknowledged_datagrams, lost_datagrams, steam_id;
+    uint32_t mtu, minimum_rtt_ms, queueing_delay_ms, delivery_bytes_per_second;
+    uint32_t incoming_bps, outgoing_bps, congestion_bps, extensions;
+} rnl_peer_snapshot;
 enum rnl_mode { RNL_OFF, RNL_ALLOWED, RNL_REQUIRED };
 enum rnl_extension { RNL_DATAGRAM_ACKS = 1, RNL_SEQUENCED = 2 };
 enum rnl_kind {
@@ -37,6 +49,19 @@ enum rnl_event_kind {
 /* One thread services each host. All calls use RNL_OK or RNL_ERROR unless documented below. */
 uint32_t RNL_CALL rnl_abi_version(void);
 rnl_host *RNL_CALL rnl_host_create(uint32_t channels);
+/* UDP, Steam or composite. A null library path selects the runtime beside the executable. */
+rnl_host *RNL_CALL rnl_host_create_ex(uint32_t channels, uint32_t transport, const char *library,
+                                      uint32_t initialize_steam);
+/* TURN modes require an allocation. TLS and DTLS require a 32-byte certificate fingerprint. */
+rnl_host *RNL_CALL rnl_host_create_turn(uint32_t channels, uint32_t transport, const char *server,
+                                        uint32_t port, const char *user, const char *password,
+                                        const void *pin, uint32_t pin_size);
+int32_t RNL_CALL rnl_host_stats(rnl_host *host, rnl_host_snapshot *stats, uint32_t capacity);
+int32_t RNL_CALL rnl_peer_stats(rnl_host *host, uint32_t peer, rnl_peer_snapshot *stats, uint32_t capacity);
+int32_t RNL_CALL rnl_steam_callbacks(rnl_host *host);
+uint64_t RNL_CALL rnl_steam_id(rnl_host *host);
+int32_t RNL_CALL rnl_steam_allow(rnl_host *host, uint64_t steam_id, uint32_t allow);
+int32_t RNL_CALL rnl_connect_steam(rnl_host *host, uint64_t steam_id, uint32_t port);
 int32_t RNL_CALL rnl_host_destroy(rnl_host *host);
 int32_t RNL_CALL rnl_host_channel(rnl_host *host, uint32_t channel, uint32_t kind);
 int32_t RNL_CALL rnl_host_modes(rnl_host *host, uint32_t binding, uint32_t datagrams,
