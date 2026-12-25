@@ -372,7 +372,7 @@ uses {$if defined(Posix)}
 {    Generics.Defaults,
      Generics.Collections;}
 
-const RNL_VERSION='1.00.2026.12.25.17.15.0000';
+const RNL_VERSION='1.00.2026.12.26.00.30.0000';
 
 type PPRNLInt8=^PRNLInt8;
      PRNLInt8=^TRNLInt8;
@@ -55046,6 +55046,49 @@ procedure TRNLHost.Start(const aAddressFamilyWorkMode:TRNLHostAddressFamilyWorkM
    end;
   end;
  end;
+ // Separate IPv4 and IPv6 sockets on one port. With an ephemeral port the system would give each
+ // socket a port of its own, while the host reports only the port of its first socket, so a peer
+ // dialling that port over IPv6, or a virtual transport attached to the IPv6 socket, would miss the
+ // host. The IPv6 socket therefore takes the port the IPv4 socket was given. If that port is taken
+ // for IPv6, both are tried again with a new one, and only after the last attempt the two keep
+ // ports of their own as before. A system without IPv6 keeps its IPv4 socket alone, and one without
+ // IPv4 gets the IPv6 socket alone, taking IPv4 on as well where aIPv6TakesIPv4 says so.
+ function AddIPv4AndIPv6Sockets(const aIPv6TakesIPv4:boolean):boolean;
+ const CountAttempts=16;
+ var Attempt:TRNLInt32;
+     Count,SocketIndex:TRNLSizeInt;
+     BoundAddress,PortAddress:TRNLAddress;
+ begin
+  result:=false;
+  for Attempt:=1 to CountAttempts do begin
+   Count:=length(fSockets);
+   if not AddSocket(RNL_IPV4,false) then begin
+    result:=AddSocket(RNL_IPV6,aIPv6TakesIPv4);
+    exit;
+   end;
+   result:=true;
+   if (fAddress.Port<>0) or
+      not fNetwork.SocketGetAddress(fSockets[Count].Socket,BoundAddress,RNL_IPV4) then begin
+    // A fixed port is the same for both families anyway
+    AddSocket(RNL_IPV6,false);
+    exit;
+   end;
+   PortAddress:=fAddress;
+   PortAddress.Port:=BoundAddress.Port;
+   if AddSocket(RNL_IPV6,false,@PortAddress) then begin
+    exit;
+   end;
+   // Either the port is taken for IPv6, or there is no IPv6 at all, which a socket on any port tells
+   // apart. On the last attempt that socket is simply kept, with a port of its own.
+   if (not AddSocket(RNL_IPV6,false)) or (Attempt=CountAttempts) then begin
+    exit;
+   end;
+   for SocketIndex:=length(fSockets)-1 downto Count do begin
+    fNetwork.SocketDestroy(fSockets[SocketIndex].Socket);
+   end;
+   SetLength(fSockets,Count);
+  end;
+ end;
 var Index,Families:TRNLInt32;
     AddressIndex:TRNLSizeInt;
     TemporaryAddress,LocalAddress:TRNLAddress;
@@ -55107,17 +55150,23 @@ begin
    RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ONLY,
    RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV6_ONLY,
    RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_AND_IPV6:begin
-    HasIPv4:=false;
-    if (Families and RNL_IPV4)<>0 then begin
-     HasIPv4:=AddSocket(RNL_IPV4,false);
-    end;
-    if (Families and RNL_IPV6)<>0 then begin
-     // The IPv6 socket only takes IPv4 on as well when there is no IPv4 socket to take it, which is
-     // what the previous version expressed by testing its fixed IPv4 slot for null
-     AddSocket(RNL_IPV6,
-               ((Families and RNL_IPV4)<>0) and
-               (aAddressFamilyWorkMode=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_AND_IPV6) and
-               not HasIPv4);
+    if (Families=(RNL_IPV4 or RNL_IPV6)) and
+       (aAddressFamilyWorkMode=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_AND_IPV6) then begin
+     // The IPv6 socket only takes IPv4 on as well when there is no IPv4 socket to take it
+     AddIPv4AndIPv6Sockets(true);
+    end else begin
+     HasIPv4:=false;
+     if (Families and RNL_IPV4)<>0 then begin
+      HasIPv4:=AddSocket(RNL_IPV4,false);
+     end;
+     if (Families and RNL_IPV6)<>0 then begin
+      // The IPv6 socket only takes IPv4 on as well when there is no IPv4 socket to take it, which is
+      // what the previous version expressed by testing its fixed IPv4 slot for null
+      AddSocket(RNL_IPV6,
+                ((Families and RNL_IPV4)<>0) and
+                (aAddressFamilyWorkMode=RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_AND_IPV6) and
+                not HasIPv4);
+     end;
     end;
    end;
    RNL_HOST_ADDRESS_FAMILY_WORK_MODE_IPV4_ON_IPV6:begin
@@ -55129,11 +55178,16 @@ begin
     // One dual stack socket if that can be had, and one socket per family if it cannot
     if ((Families and RNL_IPV6)=0) or
        not AddSocket(RNL_IPV6,(Families and RNL_IPV4)<>0) then begin
-     if (Families and RNL_IPV4)<>0 then begin
-      AddSocket(RNL_IPV4,false);
-     end;
-     if (Families and RNL_IPV6)<>0 then begin
-      AddSocket(RNL_IPV6,false);
+     if Families=(RNL_IPV4 or RNL_IPV6) then begin
+      // No dual stack socket, so one per family, both on one port
+      AddIPv4AndIPv6Sockets(false);
+     end else begin
+      if (Families and RNL_IPV4)<>0 then begin
+       AddSocket(RNL_IPV4,false);
+      end;
+      if (Families and RNL_IPV6)<>0 then begin
+       AddSocket(RNL_IPV6,false);
+      end;
      end;
     end;
    end;
