@@ -372,7 +372,7 @@ uses {$if defined(Posix)}
 {    Generics.Defaults,
      Generics.Collections;}
 
-const RNL_VERSION='1.00.2026.12.14.23.31.0000';
+const RNL_VERSION='1.00.2026.12.25.17.15.0000';
 
 type PPRNLInt8=^PRNLInt8;
      PRNLInt8=^TRNLInt8;
@@ -8325,6 +8325,7 @@ type PRNLVersion=^TRNLVersion;
        fOutgoingBandwidthLimit:TRNLUInt32;
 
        fReliableChannelBlockPacketWindowSize:TRNLUInt32;
+       fReliableChannelSendLimit:TRNLUInt32;
 
        fReliableChannelBlockPacketWindowMask:TRNLUInt32;
 
@@ -9022,6 +9023,9 @@ type PRNLVersion=^TRNLVersion;
        property OutgoingBandwidthLimit:TRNLUInt32 read fOutgoingBandwidthLimit write SetOutgoingBandwidthLimit;
        property IncomingBandwidthRate:TRNLUInt32 read GetIncomingBandwidthRate;
        property OutgoingBandwidthRate:TRNLUInt32 read GetOutgoingBandwidthRate;
+       // A smaller limit on outstanding packets, independent of the window needed to fragment
+       // a complete message. Zero uses the whole window.
+       property ReliableChannelSendLimit:TRNLUInt32 read fReliableChannelSendLimit write fReliableChannelSendLimit;
        property ReliableChannelBlockPacketWindowSize:TRNLUInt32 read fReliableChannelBlockPacketWindowSize write SetReliableChannelBlockPacketWindowSize;
        // The library wide upper bound for a single message. Note that this is not the same as
        // the limit of a reliable channel, which additionally has to fit the whole message into
@@ -49891,7 +49895,10 @@ begin
                                                 SizeOf(TRNLProtocolBlockPacketChannel)+
                                                 SizeOf(TRNLPeerReliableChannelLongMessagePacketHeader)+GenerationSize);
 
- MaxPacketsToSend:=TRNLSizeInt(fHost.fReliableChannelBlockPacketWindowSize)-TRNLSequenceNumber.Difference(fOutgoingBlockPacketSequenceNumber,fIncomingAcknowledgementSequenceNumber);
+ // Fragments waiting locally already have sequence numbers, even if the send limit held them back.
+ MaxPacketsToSend:=TRNLSizeInt(fHost.fReliableChannelBlockPacketWindowSize)-
+                   TRNLSequenceNumber.Difference(fOutgoingBlockPacketSequenceNumber,fIncomingAcknowledgementSequenceNumber)-
+                   TRNLSizeInt(fOutgoingBlockPacketQueue.Count);
 
  // Sends made during the handshake may predate selection of the actual channel mode.
  if IsSequenced then begin
@@ -50084,6 +50091,13 @@ begin
 
   // Compute the maximum allowed number of packets that can be moved in this iteration
   MaxPacketsToMove:=fHost.fReliableChannelBlockPacketWindowSize-SequenceNumberDifference;
+  if (fHost.fReliableChannelSendLimit>0) and (fHost.fReliableChannelSendLimit<fHost.fReliableChannelBlockPacketWindowSize) then begin
+   if SequenceNumberDifference>=fHost.fReliableChannelSendLimit then begin
+    MaxPacketsToMove:=0;
+   end else begin
+    MaxPacketsToMove:=fHost.fReliableChannelSendLimit-SequenceNumberDifference;
+   end;
+  end;
 
   for Index:=1 to MaxPacketsToMove do begin
 
@@ -54384,6 +54398,7 @@ begin
  fOutgoingBandwidthLimit:=0;
 
  SetReliableChannelBlockPacketWindowSize(1024);
+ fReliableChannelSendLimit:=0;
 
  fMaximumMessageSize:=16777216;
 
