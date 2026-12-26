@@ -372,7 +372,7 @@ uses {$if defined(Posix)}
 {    Generics.Defaults,
      Generics.Collections;}
 
-const RNL_VERSION='1.00.2026.12.26.00.30.0000';
+const RNL_VERSION='1.00.2026.12.26.03.00.0000';
 
 type PPRNLInt8=^PRNLInt8;
      PRNLInt8=^TRNLInt8;
@@ -6743,6 +6743,7 @@ type PRNLVersion=^TRNLVersion;
        fInstance:TRNLInstance;
       protected
        procedure PrepareHostSockets(const aSockets:TRNLHostSockets); virtual;
+       procedure PrepareHostPort(const aSockets:TRNLHostSockets;const aPort:TRNLUInt16); virtual;
        function SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean; virtual;
       public
        constructor Create(const aInstance:TRNLInstance); reintroduce; virtual;
@@ -6913,6 +6914,7 @@ type PRNLVersion=^TRNLVersion;
        function AttachSteam(const aSocket:TRNLSocket;const aFamily:TRNLAddressFamily):boolean;
       protected
        procedure PrepareHostSockets(const aSockets:TRNLHostSockets); override;
+       procedure PrepareHostPort(const aSockets:TRNLHostSockets;const aPort:TRNLUInt16); override;
        function SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean; override;
       public
        constructor Create(const aInstance:TRNLInstance;const aPrimary:TRNLNetwork;
@@ -41565,6 +41567,11 @@ procedure TRNLNetwork.PrepareHostSockets(const aSockets:TRNLHostSockets);
 begin
 end;
 
+// A virtual transport may have to follow the port selected for a wildcard host.
+procedure TRNLNetwork.PrepareHostPort(const aSockets:TRNLHostSockets;const aPort:TRNLUInt16);
+begin
+end;
+
 // Virtual transports may route a reserved destination independently of the OS socket family.
 function TRNLNetwork.SocketCanReach(const aSocket:TRNLHostSocket;const aAddress:TRNLAddress):boolean;
 begin
@@ -42315,6 +42322,42 @@ begin
  end;
  if (length(aSockets)>0) and not AttachSteam(aSockets[0].Socket,aSockets[0].Family) then begin
   raise ERNLSteamNetwork.Create('Cannot bind the Steam channel for the host port');
+ end;
+end;
+
+// When the two native families had to keep different ports, the Steam channel still has
+// to use the one the host announces. Leave the native sockets and their routing untouched.
+procedure TRNLCompositeNetwork.PrepareHostPort(const aSockets:TRNLHostSockets;const aPort:TRNLUInt16);
+var Index:TRNLSizeInt;
+    Binding:PBinding;
+    Address:TRNLAddress;
+    Socket:TRNLSocket;
+begin
+ for Index:=0 to length(aSockets)-1 do begin
+  Binding:=FindBinding(aSockets[Index].Socket);
+  if assigned(Binding) then begin
+   if fSteam.SocketGetAddress(Binding^.Steam,Address,RNL_IPV6) and (Address.Port=aPort) then begin
+    exit;
+   end;
+   Address:=RNL_ADDRESS_EMPTY;
+   Address.Port:=aPort;
+   Socket:=fSteam.SocketCreate(RNL_SOCKET_TYPE_DATAGRAM,RNL_IPV6);
+   if Socket<>RNL_SOCKET_NULL then begin
+    try
+     if fSteam.SocketBind(Socket,@Address,RNL_IPV6) then begin
+      fSteam.SocketDestroy(Binding^.Steam);
+      Binding^.Steam:=Socket;
+      Socket:=RNL_SOCKET_NULL;
+      exit;
+     end;
+    finally
+     if Socket<>RNL_SOCKET_NULL then begin
+      fSteam.SocketDestroy(Socket);
+     end;
+    end;
+   end;
+   raise ERNLSteamNetwork.Create('Cannot bind the Steam channel for the advertised port');
+  end;
  end;
 end;
 
@@ -55205,6 +55248,17 @@ begin
    raise ERNLHost.Create('Too many sockets');
   end;
   fNetwork.PrepareHostSockets(fSockets);
+  if fAddress.Host.Equals(RNL_HOST_ANY) then begin
+   for Index:=0 to length(fSockets)-1 do begin
+    if fNetwork.SocketGetAddress(fSockets[Index].Socket,TemporaryAddress,fSockets[Index].Family) then begin
+     if (fAddress.Port=0) and (length(fLocalAddresses)=0) and (length(fSockets)>1) then begin
+      fNetwork.PrepareHostPort(fSockets,TemporaryAddress.Port);
+     end;
+     fAddress:=TemporaryAddress;
+     break;
+    end;
+   end;
+  end;
  except
   ReleaseSockets;
   raise;
@@ -55213,15 +55267,6 @@ begin
  SetLength(fWaitSockets,length(fSockets));
  for Index:=0 to length(fSockets)-1 do begin
   fWaitSockets[Index]:=fSockets[Index].Socket;
- end;
-
- if fAddress.Host.Equals(RNL_HOST_ANY) then begin
-  for Index:=0 to length(fSockets)-1 do begin
-   if fNetwork.SocketGetAddress(fSockets[Index].Socket,TemporaryAddress,fSockets[Index].Family) then begin
-    fAddress:=TemporaryAddress;
-    break;
-   end;
-  end;
  end;
 
  if fAllowIncomingConnections then begin
