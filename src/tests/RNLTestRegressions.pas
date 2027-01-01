@@ -4133,6 +4133,138 @@ begin
 
 end;
 
+// SP 800-38A, F.2.1 to F.2.6. Each direction starts with the published input, including when
+// the four blocks straddle a call boundary and the IV carries the chain into the next call.
+procedure TestAESCBC;
+const BlockSize=TRNLAES.BlockSize;
+      InitialVector:array[0..15] of TRNLUInt8=(
+       $00,$01,$02,$03,$04,$05,$06,$07,$08,$09,$0a,$0b,$0c,$0d,$0e,$0f
+      );
+      PlainText:array[0..63] of TRNLUInt8=(
+       $6b,$c1,$be,$e2,$2e,$40,$9f,$96,$e9,$3d,$7e,$11,$73,$93,$17,$2a,
+       $ae,$2d,$8a,$57,$1e,$03,$ac,$9c,$9e,$b7,$6f,$ac,$45,$af,$8e,$51,
+       $30,$c8,$1c,$46,$a3,$5c,$e4,$11,$e5,$fb,$c1,$19,$1a,$0a,$52,$ef,
+       $f6,$9f,$24,$45,$df,$4f,$9b,$17,$ad,$2b,$41,$7b,$e6,$6c,$37,$10
+      );
+      Key128:array[0..15] of TRNLUInt8=(
+       $2b,$7e,$15,$16,$28,$ae,$d2,$a6,$ab,$f7,$15,$88,$09,$cf,$4f,$3c
+      );
+      Cipher128:array[0..63] of TRNLUInt8=(
+       $76,$49,$ab,$ac,$81,$19,$b2,$46,$ce,$e9,$8e,$9b,$12,$e9,$19,$7d,
+       $50,$86,$cb,$9b,$50,$72,$19,$ee,$95,$db,$11,$3a,$91,$76,$78,$b2,
+       $73,$be,$d6,$b8,$e3,$c1,$74,$3b,$71,$16,$e6,$9e,$22,$22,$95,$16,
+       $3f,$f1,$ca,$a1,$68,$1f,$ac,$09,$12,$0e,$ca,$30,$75,$86,$e1,$a7
+      );
+      Key192:array[0..23] of TRNLUInt8=(
+       $8e,$73,$b0,$f7,$da,$0e,$64,$52,$c8,$10,$f3,$2b,$80,$90,$79,$e5,
+       $62,$f8,$ea,$d2,$52,$2c,$6b,$7b
+      );
+      Cipher192:array[0..63] of TRNLUInt8=(
+       $4f,$02,$1d,$b2,$43,$bc,$63,$3d,$71,$78,$18,$3a,$9f,$a0,$71,$e8,
+       $b4,$d9,$ad,$a9,$ad,$7d,$ed,$f4,$e5,$e7,$38,$76,$3f,$69,$14,$5a,
+       $57,$1b,$24,$20,$12,$fb,$7a,$e0,$7f,$a9,$ba,$ac,$3d,$f1,$02,$e0,
+       $08,$b0,$e2,$79,$88,$59,$88,$81,$d9,$20,$a9,$e6,$4f,$56,$15,$cd
+      );
+      Key256:array[0..31] of TRNLUInt8=(
+       $60,$3d,$eb,$10,$15,$ca,$71,$be,$2b,$73,$ae,$f0,$85,$7d,$77,$81,
+       $1f,$35,$2c,$07,$3b,$61,$08,$d7,$2d,$98,$10,$a3,$09,$14,$df,$f4
+      );
+      Cipher256:array[0..63] of TRNLUInt8=(
+       $f5,$8c,$4c,$04,$d6,$e5,$f1,$ba,$77,$9e,$ab,$fb,$5f,$7b,$fb,$d6,
+       $9c,$fc,$4e,$96,$7e,$db,$80,$8d,$67,$9f,$77,$7b,$c6,$70,$2c,$7d,
+       $39,$f2,$33,$69,$a9,$d9,$ba,$cf,$a5,$30,$e2,$63,$04,$23,$14,$61,
+       $b2,$eb,$05,$e2,$c3,$9b,$e9,$fc,$da,$6c,$19,$07,$8c,$6a,$9d,$1b
+      );
+var WasInUse:boolean;
+
+ // The four published blocks also serve as the first batch of a longer, in-place operation.
+ procedure CheckKey(const aName:TRNLRawByteString;const aKey;const aKeySize:TRNLSizeInt;const aCipherText);
+ const Size=SizeOf(PlainText);
+ var AES:TRNLAES;
+     Vector,Block:array[0..BlockSize-1] of TRNLUInt8;
+     Buffer:array[0..(Size+BlockSize)-1] of TRNLUInt8;
+     Index:TRNLSizeInt;
+ begin
+  Check(AES.Initialize(aKey,aKeySize),aName+' accepts the key');
+
+  // The first inverse block precedes the XOR with the initialization vector.
+  AES.DecryptBlock(Block,aCipherText);
+  for Index:=0 to BlockSize-1 do begin
+   Block[Index]:=Block[Index] xor InitialVector[Index];
+  end;
+  Check(TRNLMemory.SecureIsEqual(Block,PlainText,BlockSize),aName+' inverse block');
+
+  // Out-of-place operation, with independent checks of both returned chaining values.
+  Move(InitialVector,Vector,BlockSize);
+  Check(AES.EncryptCBC(Buffer,PlainText,Size,Vector) and
+        TRNLMemory.SecureIsEqual(Buffer,aCipherText,Size) and
+        TRNLMemory.SecureIsEqual(Vector,Buffer[Size-BlockSize],BlockSize),aName+' encryption');
+  Move(InitialVector,Vector,BlockSize);
+  Check(AES.DecryptCBC(Buffer,aCipherText,Size,Vector) and
+        TRNLMemory.SecureIsEqual(Buffer,PlainText,Size) and
+        TRNLMemory.SecureIsEqual(Vector,PRNLUInt8Array(@aCipherText)^[Size-BlockSize],BlockSize),
+        aName+' decryption');
+
+  // The first call supplies the IV of the remaining three blocks.
+  Move(PlainText,Buffer,Size);
+  Move(InitialVector,Vector,BlockSize);
+  Check(AES.EncryptCBC(Buffer,Buffer,BlockSize,Vector) and
+        AES.EncryptCBC(Buffer[BlockSize],Buffer[BlockSize],Size-BlockSize,Vector) and
+        TRNLMemory.SecureIsEqual(Buffer,aCipherText,Size),aName+' split encryption in place');
+  Move(aCipherText,Buffer,Size);
+  Move(InitialVector,Vector,BlockSize);
+  Check(AES.DecryptCBC(Buffer,Buffer,BlockSize,Vector) and
+        AES.DecryptCBC(Buffer[BlockSize],Buffer[BlockSize],Size-BlockSize,Vector) and
+        TRNLMemory.SecureIsEqual(Buffer,PlainText,Size),aName+' split decryption in place');
+
+  // A repeated first ciphertext block at position five now chains to block four.
+  Move(aCipherText,Buffer,Size);
+  Move(aCipherText,Buffer[Size],BlockSize);
+  Move(InitialVector,Vector,BlockSize);
+  for Index:=0 to BlockSize-1 do begin
+   Block[Index]:=PlainText[Index] xor InitialVector[Index] xor Buffer[Size-BlockSize+Index];
+  end;
+  Check(AES.DecryptCBC(Buffer,Buffer,SizeOf(Buffer),Vector) and
+        TRNLMemory.SecureIsEqual(Buffer,PlainText,Size) and
+        TRNLMemory.SecureIsEqual(Buffer[Size],Block,BlockSize) and
+        TRNLMemory.SecureIsEqual(Vector,aCipherText,BlockSize),aName+' continuation across batches');
+
+  // Empty input is a no-op. A short tail or a cleared schedule must fail before any write.
+  Move(InitialVector,Vector,BlockSize);
+  Check(AES.EncryptCBC(Buffer,Buffer,0,Vector) and AES.DecryptCBC(Buffer,Buffer,0,Vector) and
+        (not AES.EncryptCBC(Buffer,Buffer,Size-1,Vector)) and
+        (not AES.DecryptCBC(Buffer,Buffer,Size-1,Vector)),aName+' block boundaries');
+  AES.Clear;
+  Check((not AES.EncryptCBC(Buffer,Buffer,Size,Vector)) and
+        (not AES.DecryptCBC(Buffer,Buffer,Size,Vector)) and
+        TRNLMemory.SecureIsEqual(Buffer,PlainText,Size) and
+        TRNLMemory.SecureIsEqual(Vector,InitialVector,BlockSize),aName+' unchanged on failure');
+ end;
+
+ // Both encryption paths must agree with the same independent vectors.
+ procedure CheckAll(const aPath:TRNLRawByteString);
+ begin
+  CheckKey(aPath+' AES-128',Key128,SizeOf(Key128),Cipher128);
+  CheckKey(aPath+' AES-192',Key192,SizeOf(Key192),Cipher192);
+  CheckKey(aPath+' AES-256',Key256,SizeOf(Key256),Cipher256);
+ end;
+
+begin
+ TestBegin('AES-CBC against SP 800-38A, in place and across calls');
+ WasInUse:=TRNLAES.HardwareInUse;
+ try
+  TRNLAES.UseHardware(false);
+  CheckAll('portable');
+  if TRNLAES.HardwareAvailable then begin
+   TRNLAES.UseHardware(true);
+   CheckAll('hardware');
+  end;
+ finally
+  TRNLAES.UseHardware(WasInUse);
+  TestEnd;
+ end;
+end;
+
 // ---------------------------------------------------------------------------------------
 // AES-GCM, on the lengths the published test cases do not reach
 // ---------------------------------------------------------------------------------------
@@ -13728,6 +13860,7 @@ begin
  TestCryptographySelfTestsPass;
  TestHashesStreamInChunksAndHMACHandlesKeyLengths;
  TestHKDFStretchesAndRefusesPastTheVectors;
+ TestAESCBC;
  TestAESGCMAgreesWithASecondImplementation;
  TestRSAAgreesWithASecondImplementation;
  TestP256AgreementIsSymmetricAndRefusesTheEdges;

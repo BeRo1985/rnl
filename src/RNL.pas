@@ -1344,7 +1344,8 @@ type PRNLVersion=^TRNLVersion;
      PRNLAESBitslicedState=^TRNLAESBitslicedState;
      TRNLAESBitslicedState=array[0..7] of TRNLUInt64;
 
-     // FIPS 197, encryption only, because counter mode and GCM never run the cipher backwards.
+     // FIPS 197. Encryption can also use hardware. Decryption uses the portable circuit and reads
+     // the same expanded key in reverse round order.
      //
      // The portable path is bitsliced, in the shape of Thomas Pornin's aes_ct64 from BearSSL, with the
      // S-box as the 113 gate circuit of Boyar and Peralta. That is the whole reason it is bitsliced:
@@ -1360,7 +1361,7 @@ type PRNLVersion=^TRNLVersion;
       public
        const BlockSize=16;
              MaximumRounds=14;
-             // How many blocks the bitsliced path encrypts in one go
+             // How many blocks the bitsliced path processes in one go
              ParallelBlocks=4;
       private
        fRounds:TRNLSizeInt;
@@ -1369,6 +1370,7 @@ type PRNLVersion=^TRNLVersion;
        // The S-box on all sixty four bytes of the state at once. Not a lookup: the circuit computes
        // the inverse in GF(2^8) and the affine map behind it out of XOR, AND and NOT alone.
        class procedure Substitute(var aState:TRNLAESBitslicedState); static;
+       class procedure InverseSubstitute(var aState:TRNLAESBitslicedState); static;
        // From four blocks of words to bit planes and back. It is its own inverse, which is why there
        // is only the one.
        class procedure Orthogonalize(var aState:TRNLAESBitslicedState); static;
@@ -1380,10 +1382,11 @@ type PRNLVersion=^TRNLVersion;
        class procedure ShiftRows(var aState:TRNLAESBitslicedState); static;
        class procedure MixColumns(var aState:TRNLAESBitslicedState); static;
        procedure EncryptBitsliced(var aState:TRNLAESBitslicedState);
-       // Up to ParallelBlocks blocks; the unused slots are encrypted as well and thrown away, which
-       // costs nothing extra since the four go through the circuit together anyway
-       procedure EncryptBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
-       // The same, by whichever path is in use
+       procedure DecryptBitsliced(var aState:TRNLAESBitslicedState);
+       // All four slots pass through the circuit together. Only the requested blocks are written.
+       procedure TransformBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt;
+                                         const aDecrypt:boolean);
+       // Encryption by whichever path is in use
        procedure EncryptBlocks(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
       public
        // Whether this processor has the instructions the hardware path needs - on x86-64 AES-NI,
@@ -1398,6 +1401,13 @@ type PRNLVersion=^TRNLVersion;
        function Initialize(const aKey;const aKeySize:TRNLSizeInt):boolean;
        procedure Clear;
        procedure EncryptBlock(out aOutput;const aInput);
+       procedure DecryptBlock(out aOutput;const aInput);
+       // SP 800-38A section 6.2. The caller supplies an unpredictable IV for each message and
+       // handles padding and authentication separately. The IV becomes the last ciphertext block
+       // for a continuation. Input and output may coincide. A missing key or an incomplete block
+       // leaves both the output and the IV untouched and returns false.
+       function EncryptCBC(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aIV):boolean;
+       function DecryptCBC(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aIV):boolean;
        // The keystream of SP 800-38D section 6.5, XORed onto aInput. The counter is the last four
        // bytes of aCounterBlock read as a big endian number, and it wraps there: GCM's inc32 never
        // carries into the twelve bytes in front of it, which is where this differs from the counter
@@ -36631,6 +36641,30 @@ begin
  FillChar(State,SizeOf(TRNLAESBitslicedState),#0);
 end;
 
+// The forward S-box is field inversion followed by an affine map. Inversion is its own inverse,
+// so the same circuit between two inverse affine maps computes the inverse S-box.
+class procedure TRNLAES.InverseSubstitute(var aState:TRNLAESBitslicedState);
+
+ // Each plane takes three rotated input bits. The two complements add the constant $05.
+ procedure InverseAffine(var aPlanes:TRNLAESBitslicedState);
+ var Planes:TRNLAESBitslicedState;
+     Index:TRNLSizeInt;
+ begin
+  for Index:=0 to 7 do begin
+   Planes[Index]:=aPlanes[(Index+7) and 7] xor aPlanes[(Index+5) and 7] xor aPlanes[(Index+2) and 7];
+  end;
+  Planes[0]:=not Planes[0];
+  Planes[2]:=not Planes[2];
+  aPlanes:=Planes;
+  FillChar(Planes,SizeOf(Planes),#0);
+ end;
+
+begin
+ InverseAffine(aState);
+ Substitute(aState);
+ InverseAffine(aState);
+end;
+
 class procedure TRNLAES.ShiftRows(var aState:TRNLAESBitslicedState);
 var Index:TRNLSizeInt;
     Value:TRNLUInt64;
@@ -36706,7 +36740,35 @@ begin
  end;
 end;
 
-procedure TRNLAES.EncryptBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt);
+// FIPS 197 section 5.3. The last encryption round omitted MixColumns. Both linear maps have
+// order four, so applying each three times gives its inverse in the original bit plane layout.
+procedure TRNLAES.DecryptBitsliced(var aState:TRNLAESBitslicedState);
+var Round,Index:TRNLSizeInt;
+begin
+ for Round:=fRounds downto 1 do begin
+  for Index:=0 to 7 do begin
+   aState[Index]:=aState[Index] xor fBitslicedRoundKeys[(Round shl 3)+Index];
+  end;
+  if Round<>fRounds then begin
+   MixColumns(aState);
+   MixColumns(aState);
+   MixColumns(aState);
+  end;
+  ShiftRows(aState);
+  ShiftRows(aState);
+  ShiftRows(aState);
+  InverseSubstitute(aState);
+ end;
+
+ // The initial key addition is the final operation on the way back.
+ for Index:=0 to 7 do begin
+  aState[Index]:=aState[Index] xor fBitslicedRoundKeys[Index];
+ end;
+end;
+
+// Interleaving and byte order are identical in both directions.
+procedure TRNLAES.TransformBlocksPortable(out aOutput;const aInput;const aCountBlocks:TRNLSizeInt;
+                                         const aDecrypt:boolean);
 var Words:array[0..(ParallelBlocks*4)-1] of TRNLUInt32;
     State:TRNLAESBitslicedState;
     Index:TRNLSizeInt;
@@ -36720,7 +36782,11 @@ begin
   InterleaveIn(State[Index],State[Index+4],Words[Index shl 2]);
  end;
  Orthogonalize(State);
- EncryptBitsliced(State);
+ if aDecrypt then begin
+  DecryptBitsliced(State);
+ end else begin
+  EncryptBitsliced(State);
+ end;
  Orthogonalize(State);
  for Index:=0 to ParallelBlocks-1 do begin
   InterleaveOut(Words[Index shl 2],State[Index],State[Index+4]);
@@ -36866,12 +36932,76 @@ begin
   exit;
  end;
 {$ifend}
- EncryptBlocksPortable(aOutput,aInput,aCountBlocks);
+ TransformBlocksPortable(aOutput,aInput,aCountBlocks,false);
 end;
 
 procedure TRNLAES.EncryptBlock(out aOutput;const aInput);
 begin
  EncryptBlocks(aOutput,aInput,1);
+end;
+
+// One block, with the same in-place semantics as EncryptBlock.
+procedure TRNLAES.DecryptBlock(out aOutput;const aInput);
+begin
+ TransformBlocksPortable(aOutput,aInput,1,true);
+end;
+
+// Each block depends on the preceding ciphertext, including across calls.
+function TRNLAES.EncryptCBC(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aIV):boolean;
+var Block:array[0..BlockSize-1] of TRNLUInt8;
+    Offset,Index:TRNLSizeUInt;
+begin
+ result:=(fRounds<>0) and ((aSize mod BlockSize)=0);
+ if not result then begin
+  exit;
+ end;
+
+ // The complete input block is consumed before any output overwrites it.
+ Offset:=0;
+ while Offset<aSize do begin
+  for Index:=0 to BlockSize-1 do begin
+   Block[Index]:=PRNLUInt8Array(@aInput)^[Offset+Index] xor PRNLUInt8Array(@aIV)^[Index];
+  end;
+  EncryptBlock(aIV,Block);
+  Move(aIV,PRNLUInt8Array(@aOutput)^[Offset],BlockSize);
+  inc(Offset,BlockSize);
+ end;
+ FillChar(Block,SizeOf(Block),#0);
+end;
+
+// All ciphertext blocks in a batch can pass through the inverse cipher together.
+function TRNLAES.DecryptCBC(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aIV):boolean;
+var CipherText,PlainText:array[0..(ParallelBlocks*BlockSize)-1] of TRNLUInt8;
+    Offset,Count,Index:TRNLSizeUInt;
+begin
+ result:=(fRounds<>0) and ((aSize mod BlockSize)=0);
+ if not result then begin
+  exit;
+ end;
+
+ // A saved batch supplies the chaining bytes even when output replaces input.
+ Offset:=0;
+ while Offset<aSize do begin
+  Count:=aSize-Offset;
+  if Count>SizeOf(CipherText) then begin
+   Count:=SizeOf(CipherText);
+  end;
+  Move(PRNLUInt8Array(@aInput)^[Offset],CipherText,Count);
+  TransformBlocksPortable(PlainText,CipherText,Count div BlockSize,true);
+
+  // Only the first block takes its chaining bytes from outside the batch.
+  for Index:=0 to BlockSize-1 do begin
+   PlainText[Index]:=PlainText[Index] xor PRNLUInt8Array(@aIV)^[Index];
+  end;
+  for Index:=BlockSize to Count-1 do begin
+   PlainText[Index]:=PlainText[Index] xor CipherText[Index-BlockSize];
+  end;
+  Move(CipherText[Count-BlockSize],aIV,BlockSize);
+  Move(PlainText,PRNLUInt8Array(@aOutput)^[Offset],Count);
+  inc(Offset,Count);
+ end;
+ FillChar(PlainText,SizeOf(PlainText),#0);
+ FillChar(CipherText,SizeOf(CipherText),#0);
 end;
 
 procedure TRNLAES.CounterMode(out aOutput;const aInput;const aSize:TRNLSizeUInt;var aCounterBlock);

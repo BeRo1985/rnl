@@ -224,6 +224,11 @@ are the typical case for egoshooters, racing games, and so forth. Or in other wo
          key, DNS and IP subject alternative names, PEM export and SHA-256 fingerprints
        - SNI, ALPN, a HelloRetryRequest for a missing key share, KeyUpdate in either direction and
          independent read and write shutdown
+   - AES-CBC (NIST SP 800-38A) for existing formats with separate authentication
+       - `TRNLAES.EncryptCBC` and `DecryptCBC` operate on whole blocks, including in place. The
+         caller provides a fresh unpredictable IV for each message. Both calls update it to the
+         last ciphertext block so processing can continue in chunks. Padding and authentication
+         belong to the enclosing format. Verify the authentication tag before decrypting.
    - AES-GCM (NIST SP 800-38D)
        - Constant time in plain Pascal: bitsliced AES with the Boyar-Peralta S-box and a GHASH
          without tables, so that no memory access depends on the key or the data
